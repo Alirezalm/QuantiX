@@ -17,9 +17,19 @@ DEFAULT_MODELS_DIR = Path("models/hf")
 # Default root for converted GGUF files.
 DEFAULT_GGUF_DIR = Path("models/gguf")
 
+# Default root for benchmark results.
+DEFAULT_RESULTS_DIR = Path("results/raw")
+
 # llama.cpp is vendored (cloned) at the project root; see README for setup.
 CONVERT_SCRIPT = Path("llama.cpp/convert_hf_to_gguf.py")
 QUANTIZE_BIN = Path("llama.cpp/build/bin/llama-quantize")
+BENCH_BIN = Path("llama.cpp/build/bin/llama-bench")
+
+# llama-bench defaults, matching the project's standard benchmark invocation.
+DEFAULT_PROMPT_SIZES = [128, 512, 2048]
+DEFAULT_GEN_TOKENS = 128
+DEFAULT_REPETITIONS = 10
+DEFAULT_NGL = 99
 
 
 class GGUFOutType(str, enum.Enum):
@@ -203,6 +213,15 @@ def _model_name(gguf_file: Path) -> str:
     return stem
 
 
+def _model_tag(gguf_file: Path) -> str:
+    """Return a GGUF file's trailing type tag (e.g. "F16", "Q4_K_M"), or its full stem if none matches."""
+    stem = gguf_file.stem
+    for suffix in GGUF_OUTTYPES + QUANT_TYPES:
+        if stem.upper().endswith(f"-{suffix.upper()}"):
+            return stem[-len(suffix):]
+    return stem
+
+
 def quantize_model(
     base_gguf: Path,
     quant_type: str,
@@ -278,6 +297,109 @@ def quantize_all(base_gguf: Path) -> list[Path]:
     return [quantize_model(base_gguf, quant_type) for quant_type in QUANT_TYPES]
 
 
+def benchmark_model(
+    model: Path,
+    prompt_sizes: Optional[list[int]] = None,
+    gen_tokens: int = DEFAULT_GEN_TOKENS,
+    repetitions: int = DEFAULT_REPETITIONS,
+    ngl: int = DEFAULT_NGL,
+    outfile: Optional[Path] = None,
+) -> Path:
+    """Benchmark a GGUF model with llama.cpp's llama-bench.
+
+    Args:
+        model: Path to the GGUF file to benchmark.
+        prompt_sizes: Prompt sizes to test (llama-bench's -p). Defaults to
+            DEFAULT_PROMPT_SIZES.
+        gen_tokens: Tokens to generate per test (-n).
+        repetitions: Repetitions per test (-r).
+        ngl: Number of layers to offload to the GPU (-ngl).
+        outfile: Path to write the JSON results to. Defaults to
+            results/raw/<model-tag>_bench.json, where <model-tag> is the
+            file's own trailing type tag, e.g. "Q4_K_M".
+
+    Returns:
+        The path the JSON results were written to.
+
+    Raises:
+        typer.Exit: If llama-bench hasn't been built or the run fails.
+    """
+    if prompt_sizes is None:
+        prompt_sizes = DEFAULT_PROMPT_SIZES
+
+    if not BENCH_BIN.exists():
+        typer.secho(
+            f"{BENCH_BIN} not found. Build llama.cpp first (see README).",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    if outfile is None:
+        outfile = DEFAULT_RESULTS_DIR / f"{_model_tag(model)}_bench.json"
+
+    # llama-bench's JSON output goes to stdout; we redirect that to outfile
+    # ourselves (same as the project's `> results/raw/...` convention) while
+    # leaving its progress logging on stderr to reach the terminal.
+    outfile.parent.mkdir(parents=True, exist_ok=True)
+
+    command = [
+        str(BENCH_BIN),
+        "-m",
+        str(model),
+        "-p",
+        ",".join(str(p) for p in prompt_sizes),
+        "-n",
+        str(gen_tokens),
+        "-r",
+        str(repetitions),
+        "-ngl",
+        str(ngl),
+        "-o",
+        "json",
+    ]
+
+    typer.secho(f"Benchmarking {model} -> {outfile}", fg=typer.colors.CYAN)
+    with open(outfile, "wb") as f:
+        result = subprocess.run(command, stdout=f)
+    if result.returncode != 0:
+        typer.secho(
+            f"Benchmark failed (exit code {result.returncode}).",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=result.returncode)
+
+    typer.secho(f"Done: {outfile}", fg=typer.colors.GREEN)
+    return outfile
+
+
+def benchmark_all(
+    prompt_sizes: Optional[list[int]] = None,
+    gen_tokens: int = DEFAULT_GEN_TOKENS,
+    repetitions: int = DEFAULT_REPETITIONS,
+    ngl: int = DEFAULT_NGL,
+) -> list[Path]:
+    """Benchmark every GGUF file in models/gguf.
+
+    Args:
+        prompt_sizes: Prompt sizes to test, applied to every model.
+        gen_tokens: Tokens to generate per test, applied to every model.
+        repetitions: Repetitions per test, applied to every model.
+        ngl: Number of layers to offload to the GPU, applied to every model.
+
+    Returns:
+        The result file paths, one per .gguf file found, in sorted order.
+    """
+    gguf_files = sorted(DEFAULT_GGUF_DIR.glob("*.gguf"))
+    return [
+        benchmark_model(
+            f, prompt_sizes=prompt_sizes, gen_tokens=gen_tokens, repetitions=repetitions, ngl=ngl
+        )
+        for f in gguf_files
+    ]
+
+
 @app.command()
 def quantize(
     model: Path = typer.Argument(
@@ -312,6 +434,64 @@ def quantize(
         quantize_all(model)
     else:
         quantize_model(model, quant_type.value, outfile=outfile)
+
+
+@app.command()
+def benchmark(
+    model: Optional[Path] = typer.Argument(
+        None,
+        help="GGUF file to benchmark, e.g. models/gguf/llama-3.2-1b-instruct-Q4_K_M.gguf. Omit with --all.",
+    ),
+    all_models: bool = typer.Option(
+        False, "--all", help="Benchmark every GGUF file in models/gguf instead of a single model."
+    ),
+    prompt_sizes: str = typer.Option(
+        ",".join(str(p) for p in DEFAULT_PROMPT_SIZES),
+        "--prompt-sizes",
+        "-p",
+        help="Comma-separated prompt sizes to test.",
+    ),
+    gen_tokens: int = typer.Option(
+        DEFAULT_GEN_TOKENS, "--gen-tokens", "-n", help="Tokens to generate per test."
+    ),
+    repetitions: int = typer.Option(
+        DEFAULT_REPETITIONS, "--repetitions", "-r", help="Repetitions per test."
+    ),
+    ngl: int = typer.Option(
+        DEFAULT_NGL, "--ngl", help="Number of layers to offload to the GPU."
+    ),
+    outfile: Optional[Path] = typer.Option(
+        None,
+        "--outfile",
+        "-o",
+        help=(
+            "Path to write the JSON results to (default: "
+            "results/raw/<model-tag>_bench.json). Not valid with --all."
+        ),
+    ),
+):
+    """Benchmark a GGUF model (or every GGUF model) with llama-bench."""
+    sizes = [int(p) for p in prompt_sizes.split(",")]
+
+    if all_models:
+        if model is not None:
+            typer.secho("Pass either MODEL or --all, not both.", fg=typer.colors.RED, err=True)
+            raise typer.Exit(code=1)
+        if outfile is not None:
+            typer.secho(
+                "--outfile can't be used with --all, since it produces multiple files.",
+                fg=typer.colors.RED,
+                err=True,
+            )
+            raise typer.Exit(code=1)
+        benchmark_all(prompt_sizes=sizes, gen_tokens=gen_tokens, repetitions=repetitions, ngl=ngl)
+    else:
+        if model is None:
+            typer.secho("MODEL is required unless --all is given.", fg=typer.colors.RED, err=True)
+            raise typer.Exit(code=1)
+        benchmark_model(
+            model, prompt_sizes=sizes, gen_tokens=gen_tokens, repetitions=repetitions, ngl=ngl, outfile=outfile
+        )
 
 
 @app.command()
