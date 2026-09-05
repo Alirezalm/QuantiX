@@ -1,0 +1,26 @@
+[project]
+name = "quantix"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "gguf>=0.1.0",
+    "huggingface-hub>=0.36.2",
+    "numpy~=1.26.4",
+    "protobuf>=4.21.0,<5.0.0",
+    "sentencepiece>=0.1.98,<0.3.0",
+    "torch==2.11.0",
+    "transformers==4.57.6",
+    "typer>=0.24.2",
+]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+# Restrict this index to packages explicitly sourced to it (torch, below) so
+# it isn't consulted for everything else's resolution.
+explicit = true
