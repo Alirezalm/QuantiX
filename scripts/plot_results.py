@@ -27,6 +27,7 @@ from matplotlib.colors import LinearSegmentedColormap
 from matplotlib.lines import Line2D
 from matplotlib.patches import FancyBboxPatch
 from matplotlib.ticker import FuncFormatter
+from matplotlib.transforms import Bbox
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = SCRIPT_DIR.parent
@@ -57,9 +58,15 @@ VARIANT_RAMP = ["#21005D", "#381E72", "#4F378B", "#6750A4", "#7F67BE", "#9A82DB"
 FIG_SIZE = (7.2, 4.8)
 CARD_INSET = 0.13                 # inches of page showing around the card
 BAR_AXES = (0.150, 0.150, 0.790, 0.630)
+BAR_AXES_NARROW = (0.150, 0.150, 0.655, 0.630)   # leaves a right column for deltas
 LINE_AXES = (0.100, 0.150, 0.700, 0.630)
 PARETO_AXES = (0.098, 0.150, 0.870, 0.630)
 BAR_THICKNESS_PT = 15.0
+
+# Offsets (in points) a scatter label may take, tried in order until one clears
+# every already-placed label, marker and the frontier line.
+LABEL_OFFSETS = [(0, 13), (0, -15), (14, 0), (-14, 0),
+                 (12, 10), (-12, 10), (12, -12), (-12, -12)]
 
 SOURCE_NOTE = "Source: results/processed/summary.csv"
 
@@ -135,6 +142,56 @@ def _data_units_per_point(fig, axes_rect: tuple, ax) -> float:
     x0, x1 = ax.get_xlim()
     axes_width_pt = axes_rect[2] * fig.get_size_inches()[0] * 72.0
     return (x1 - x0) / axes_width_pt
+
+
+def _halo(width: float = 2.8) -> list:
+    """A surface-colored stroke that keeps a label readable over marks and rules."""
+    return [path_effects.withStroke(linewidth=width, foreground=CARD)]
+
+
+def _overlap_area(a: Bbox, b: Bbox) -> float:
+    dx = min(a.x1, b.x1) - max(a.x0, b.x0)
+    dy = min(a.y1, b.y1) - max(a.y0, b.y0)
+    return dx * dy if dx > 0 and dy > 0 else 0.0
+
+
+def _apply_offset(text, dx: float, dy: float) -> None:
+    text.xyann = (dx, dy)
+    text.set_ha("center" if dx == 0 else ("left" if dx > 0 else "right"))
+    text.set_va("center" if dy == 0 else ("bottom" if dy > 0 else "top"))
+
+
+def _place_point_labels(fig, ax, xs, ys, labels, obstacles: list) -> None:
+    """Label each point at the first offset that clears everything placed so far.
+
+    Points on a tight frontier collide if every label takes the same fixed
+    offset, so each one tries LABEL_OFFSETS in turn and keeps the first that
+    overlaps nothing - or, if none is clear, the one that overlaps least.
+    """
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    axes_box = ax.get_window_extent(renderer)
+    placed = list(obstacles)
+
+    for x, y, label in zip(xs, ys, labels):
+        text = ax.annotate(label, (x, y), textcoords="offset points", fontsize=8.2,
+                           color=ON_SURFACE_VARIANT, zorder=6)
+        text.set_path_effects(_halo())
+        best = None
+        for dx, dy in LABEL_OFFSETS:
+            _apply_offset(text, dx, dy)
+            box = text.get_window_extent(renderer).expanded(1.15, 1.45)
+            penalty = sum(_overlap_area(box, other) for other in placed)
+            inside = (axes_box.containsx(box.x0) and axes_box.containsx(box.x1)
+                      and axes_box.containsy(box.y0) and axes_box.containsy(box.y1))
+            if not inside:
+                penalty += 10_000.0
+            if best is None or penalty < best[0]:
+                best = (penalty, (dx, dy), box)
+            if penalty == 0:
+                break
+        _apply_offset(text, *best[1])
+        placed.append(best[2])
 
 
 def _load_summary(csv_path: Path) -> list[dict]:
