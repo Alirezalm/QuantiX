@@ -249,22 +249,24 @@ def _bar_panel(
     variants = [row["variant"] for row in rows]
     values = [row[key] * scale for row in rows]
 
-    fig, ax = _new_figure(title, subtitle, BAR_AXES)
-    headroom = 1.46 if deltas else 1.22
-    ax.set_xlim(0, max(values) * headroom)
+    # Deltas live in their own column outside the plot, so the value axis stays
+    # tight to the data instead of being padded out to make room for them.
+    axes_rect = BAR_AXES_NARROW if deltas else BAR_AXES
+    fig, ax = _new_figure(title, subtitle, axes_rect)
+    ax.set_xlim(0, max(values) * 1.20)
     ax.set_ylim(len(values) - 0.45, -1.25 if baseline is not None else -0.65)
 
-    unit = _data_units_per_point(fig, BAR_AXES, ax)
+    unit = _data_units_per_point(fig, axes_rect, ax)
     cap = (BAR_THICKNESS_PT / 2.0) * unit
     for i, (value, variant) in enumerate(zip(values, variants)):
         ax.plot([0.0, max(value - cap, 0.0)], [i, i], color=colors[variant],
                 lw=BAR_THICKNESS_PT, solid_capstyle="round", zorder=3)
-        ax.text(value + 9 * unit, i, fmt(value), va="center", ha="left",
-                fontsize=9, fontweight="semibold", color=ON_SURFACE)
+        ax.text(value + 9 * unit, i, fmt(value), va="center", ha="left", zorder=5,
+                fontsize=9, fontweight="bold", color=ON_SURFACE, path_effects=_halo())
     if deltas:
         for i, delta in enumerate(deltas):
-            ax.text(ax.get_xlim()[1] - 4 * unit, i, delta, va="center", ha="right",
-                    fontsize=8.2, color=ON_SURFACE_VARIANT)
+            ax.text(1.035, i, delta, transform=ax.get_yaxis_transform(), va="center",
+                    ha="left", fontsize=8.2, color=ON_SURFACE_VARIANT)
 
     if baseline is not None:
         ax.axvline(baseline, color=PRIMARY, lw=1.2, ls=(0, (4, 3)), zorder=2)

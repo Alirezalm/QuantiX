@@ -18,6 +18,26 @@ comparing them all — then plot that CSV into figures.
   quality evals for *every* GGUF file you've produced, written to one summary CSV.
 - **`scripts/plot_results.py`** — turns that CSV into eleven figures (model size, memory,
   throughput, latency, MMLU/GSM8K accuracy, and Pareto frontiers of quality vs. size/speed).
+- **`ui`** — a local web interface over all of the above: launch runs, watch phase-by-phase
+  progress, browse the results table and figures, and upload/download summary CSVs.
+
+## Example results
+
+Two of the eleven figures from a run over Llama-3.2-1B-Instruct (seven variants, F16 down to
+Q2_K) on a single machine:
+
+![Decode throughput by quantization type](figs/fig04_decode_throughput.png)
+
+Token generation gets faster as precision drops — Q4_K_M generates at 270 tok/s against F16's
+109 tok/s, a 2.5x speedup, because decoding is memory-bandwidth bound and smaller weights mean
+less to read per token.
+
+![MMLU accuracy vs. model size](figs/fig09_pareto_mmlu_vs_size.png)
+
+But size buys quality unevenly. Q6_K matches F16's MMLU accuracy at 2.4x smaller, so everything
+to its right (Q8_0, F16) is dominated — paying for bytes that add nothing here. The frontier,
+not the smallest file, is what you pick from. (This particular run used a small MMLU subset on a
+1B model, where accuracy sits near chance; run the full eval before trusting the ordering.)
 
 ## Requirements
 
@@ -45,6 +65,7 @@ throughput and latency measurements) and optional extras for the heavier pieces:
 | `convert` | torch, transformers, sentencepiece, gguf | `quantix convert` |
 | `eval` | lm-evaluation-harness | MMLU/GSM8K (`quantix run`, or calling `utils.mmlu_accuracy`/`gsm8k_accuracy` directly) |
 | `viz` | matplotlib | `scripts/plot_results.py` |
+| `ui` | fastapi, uvicorn | `quantix ui` (the web interface) |
 | `all` | all of the above | the full pipeline described below |
 
 For the full walkthrough in this README, install everything:
@@ -111,6 +132,45 @@ uv run python scripts/plot_results.py
 Steps 1–3 work on any GGUF model, one file/type at a time, so you can build up whichever set of
 variants you actually want to compare (skip `--type all` and quantize just the ones you need).
 
+## Web UI
+
+If you'd rather not drive all of that from a terminal, `quantix ui` serves the same
+functionality as a local web app:
+
+```bash
+quantix ui
+# -> http://127.0.0.1:8000 (opens automatically; --no-open to skip)
+```
+
+Five tabs, mapping onto the commands above:
+
+| Tab | What you can do |
+|---|---|
+| **Models** | Download a Hub repo, convert a checkout to GGUF, quantize a GGUF to one type or the whole ladder |
+| **Measure** | Start the full pipeline (with latency-sample and eval-limit controls), or run just the throughput benchmark with custom prompt sizes/reps/`-ngl` |
+| **Results** | Browse the summary table, upload a CSV from a previous run, download the current one, generate figures |
+| **Figures** | The eleven plotted figures, with PDF download links |
+| **Serve** | Start/stop a background `llama-server` on any GGUF and get its URL |
+
+A progress dock at the bottom of the window tracks whatever is running. For a full pipeline it
+draws a grid of every model against the four phases (throughput, latency, MMLU, GSM8K), filling
+cells in as they complete and showing each phase's headline number as it lands, so you can see
+where a multi-hour run actually is. It deliberately does **not** mirror llama.cpp's verbose
+output: that keeps streaming to the terminal running `quantix ui`, while the browser shows phase
+state plus a short "recent activity" tail.
+
+Two things worth knowing:
+
+- **One job at a time.** Benchmarks measure this machine, so running two at once would produce
+  numbers that mean nothing. Starting a second job is refused rather than queued.
+- **Stopping is cooperative.** *Stop* takes effect at the next phase boundary — a step already
+  inside `llama-bench` or an lm-eval task runs to completion first. For long unattended runs
+  prefer the CLI, which isn't tied to the lifetime of a browser tab or the UI process.
+
+The UI binds to `127.0.0.1` and has no authentication by design: it runs local binaries on local
+files, so anything that can reach it can do what you can. Don't put it on a shared address
+(`--host 0.0.0.0`) or forward the port.
+
 ## Fine-grained control vs. `run`
 
 `quantix run` is the fast path: it benchmarks, latency/memory-profiles, and evaluates every
@@ -146,6 +206,7 @@ defaults — `-ngl`, context size, host/port, repetitions, etc.
 | `benchmark [MODEL]` | Throughput via `llama-bench` | `--all`, `--prompt-sizes`, `--gen-tokens`, `--repetitions`, `--ngl` |
 | `serve MODEL` | Foreground `llama-server` | `--host`, `--port`, `--ctx-size`, `--parallel`, `--cache-prompt` |
 | `run` | Benchmark + latency/memory + MMLU/GSM8K for every GGUF, -> one CSV | `--latency-runs`, `--limit`, `--outfile` |
+| `ui` | Local web interface over every command above | `--host`, `--port`, `--no-open` |
 
 `scripts/plot_results.py` reads that CSV and isn't a `quantix` subcommand — run it directly:
 
@@ -174,9 +235,12 @@ One row per model variant (`F16`, `Q8_0`, `Q6_K`, `Q5_K_M`, `Q4_K_M`, `Q3_K_M`, 
 ## Project layout
 
 ```
-quantix.py               CLI (Typer): download, convert, quantize, benchmark, serve, run
+quantix.py               CLI (Typer): download, convert, quantize, benchmark, serve, run, ui
 utils.py                 Shared logic: throughput/latency/memory measurement, MMLU/GSM8K eval
+webui.py                 FastAPI backend for `quantix ui` (wraps the same functions the CLI calls)
+webui_static/            Frontend (plain HTML/CSS/JS, no build step)
 scripts/plot_results.py  summary.csv -> results/figures/*.{png,pdf}
+figs/                    two sample figures checked into git for the README
 llama.cpp/                built locally, not tracked in git (see Setup)
 models/hf/                downloaded HF models (gitignored)
 models/gguf/               converted/quantized GGUF files (gitignored)

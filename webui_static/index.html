@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Quantix</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="logo" aria-hidden="true">Q</span>
+    <div>
+      <h1>Quantix</h1>
+      <p class="tagline">Quantization analysis for llama.cpp</p>
+    </div>
+  </div>
+  <div id="env-chips" class="chips" aria-label="Environment status"></div>
+</header>
+
+<nav class="tabs" role="tablist">
+  <button class="tab is-active" role="tab" data-tab="models">Models</button>
+  <button class="tab" role="tab" data-tab="measure">Measure</button>
+  <button class="tab" role="tab" data-tab="results">Results</button>
+  <button class="tab" role="tab" data-tab="figures">Figures</button>
+  <button class="tab" role="tab" data-tab="serve">Serve</button>
+</nav>
+
+<main>
+  <!-- ------------------------------------------------------------------ -->
+  <section class="panel is-active" data-panel="models">
+    <div class="card">
+      <h2>Download from Hugging Face</h2>
+      <p class="hint">Fetches a repo into <code>models/hf/&lt;name&gt;</code> with the <code>hf</code> CLI.</p>
+      <div class="row">
+        <label class="field grow">
+          <span>Repo ID</span>
+          <input id="dl-model-id" type="text" placeholder="meta-llama/Llama-3.2-1B-Instruct" spellcheck="false">
+        </label>
+        <label class="field">
+          <span>Revision <em>optional</em></span>
+          <input id="dl-revision" type="text" placeholder="main" spellcheck="false">
+        </label>
+        <button class="btn filled" id="dl-start">Download</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Hugging Face checkouts</h2>
+      <p class="hint">Convert a checkout to GGUF before quantizing it.</p>
+      <div id="hf-list" class="list"></div>
+    </div>
+
+    <div class="card">
+      <h2>GGUF models</h2>
+      <p class="hint">Quantize the F16 base to one type, or to the full ladder in one go.</p>
+      <div id="gguf-list" class="list"></div>
+    </div>
+  </section>
+
+  <!-- ------------------------------------------------------------------ -->
+  <section class="panel" data-panel="measure">
+    <div class="card accent">
+      <h2>Full pipeline</h2>
+      <p class="hint">
+        Every GGUF in <code>models/gguf</code> through all four phases — throughput,
+        latency &amp; memory, MMLU, GSM8K — then writes
+        <code>results/processed/summary.csv</code>.
+      </p>
+      <div class="row">
+        <label class="field">
+          <span>Latency samples</span>
+          <input id="run-latency-runs" type="number" min="1" value="10">
+        </label>
+        <label class="field">
+          <span>Eval limit <em>blank = full</em></span>
+          <input id="run-limit" type="number" min="1" placeholder="full dataset">
+        </label>
+        <button class="btn filled" id="run-start">Start full pipeline</button>
+      </div>
+      <p class="warn" id="run-warning"></p>
+    </div>
+
+    <div class="card">
+      <h2>Throughput benchmark only</h2>
+      <p class="hint">llama-bench per model, written to <code>results/raw/&lt;variant&gt;_bench.json</code>.</p>
+      <div class="row">
+        <label class="field">
+          <span>Prompt sizes</span>
+          <input id="bench-prompt-sizes" type="text" value="128,512,2048" spellcheck="false">
+        </label>
+        <label class="field">
+          <span>Generated tokens</span>
+          <input id="bench-gen-tokens" type="number" min="1" value="128">
+        </label>
+        <label class="field">
+          <span>Repetitions</span>
+          <input id="bench-reps" type="number" min="1" value="10">
+        </label>
+        <label class="field">
+          <span>GPU layers</span>
+          <input id="bench-ngl" type="number" min="0" value="99">
+        </label>
+      </div>
+      <div class="row">
+        <label class="field grow">
+          <span>Model</span>
+          <select id="bench-model"></select>
+        </label>
+        <button class="btn" id="bench-one">Benchmark selected</button>
+        <button class="btn" id="bench-all">Benchmark all</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- ------------------------------------------------------------------ -->
+  <section class="panel" data-panel="results">
+    <div class="card">
+      <h2>Summary CSVs</h2>
+      <div class="row">
+        <label class="field grow">
+          <span>Loaded file</span>
+          <select id="summary-select"></select>
+        </label>
+        <button class="btn" id="summary-download">Download CSV</button>
+        <label class="btn" for="summary-upload-input">Upload CSV</label>
+        <input id="summary-upload-input" type="file" accept=".csv" hidden>
+        <button class="btn filled" id="plot-start">Generate figures</button>
+      </div>
+      <p class="hint" id="summary-meta"></p>
+    </div>
+
+    <div class="card wide">
+      <h2>Measurements</h2>
+      <div class="table-scroll">
+        <table id="summary-table" class="data"></table>
+      </div>
+    </div>
+  </section>
+
+  <!-- ------------------------------------------------------------------ -->
+  <section class="panel" data-panel="figures">
+    <div class="card">
+      <h2>Figures</h2>
+      <p class="hint">
+        Rendered by <code>scripts/plot_results.py</code> into <code>results/figures</code>.
+        Generate them from the Results tab after a run.
+      </p>
+      <div class="row">
+        <button class="btn" id="figures-refresh">Refresh</button>
+      </div>
+    </div>
+    <div id="figure-grid" class="figure-grid"></div>
+  </section>
+
+  <!-- ------------------------------------------------------------------ -->
+  <section class="panel" data-panel="serve">
+    <div class="card">
+      <h2>Serve a model</h2>
+      <p class="hint">
+        Runs llama-server in the background so you can send it requests
+        (OpenAI-compatible <code>/v1/completions</code>, plus llama.cpp's own <code>/completion</code>).
+      </p>
+      <div class="row">
+        <label class="field grow">
+          <span>Model</span>
+          <select id="serve-model"></select>
+        </label>
+        <label class="field">
+          <span>Host</span>
+          <input id="serve-host" type="text" value="127.0.0.1" spellcheck="false">
+        </label>
+        <label class="field">
+          <span>Port</span>
+          <input id="serve-port" type="number" value="8080">
+        </label>
+      </div>
+      <div class="row">
+        <label class="field">
+          <span>Context size</span>
+          <input id="serve-ctx" type="number" value="4096">
+        </label>
+        <label class="field">
+          <span>Slots</span>
+          <input id="serve-parallel" type="number" value="1">
+        </label>
+        <label class="field">
+          <span>GPU layers</span>
+          <input id="serve-ngl" type="number" value="99">
+        </label>
+        <label class="check">
+          <input id="serve-cache" type="checkbox">
+          <span>Prompt caching</span>
+        </label>
+      </div>
+      <div class="row">
+        <button class="btn filled" id="serve-start">Start server</button>
+        <button class="btn" id="serve-stop">Stop server</button>
+      </div>
+      <div id="serve-status" class="serve-status"></div>
+    </div>
+  </section>
+</main>
+
+<!-- Job progress dock: visible whenever a job is running or has just ended -->
+<aside id="dock" class="dock is-hidden" aria-live="polite">
+  <div class="dock-head">
+    <div class="dock-title">
+      <span id="dock-spinner" class="spinner" aria-hidden="true"></span>
+      <div>
+        <strong id="dock-name">Idle</strong>
+        <span id="dock-sub" class="dock-sub"></span>
+      </div>
+    </div>
+    <div class="dock-actions">
+      <span id="dock-elapsed" class="mono"></span>
+      <button class="btn small" id="dock-cancel" title="Cancellation lands after the current step finishes">Stop</button>
+      <button class="btn small ghost" id="dock-dismiss">Dismiss</button>
+    </div>
+  </div>
+  <div class="bar"><div id="dock-bar" class="bar-fill"></div></div>
+  <div id="dock-body" class="dock-body"></div>
+  <details id="dock-recent-wrap" class="recent">
+    <summary>Recent activity</summary>
+    <ol id="dock-recent" class="recent-lines mono"></ol>
+  </details>
+</aside>
+
+<div id="toasts" class="toasts" aria-live="assertive"></div>
+
+<script src="/app.js"></script>
+</body>
+</html>

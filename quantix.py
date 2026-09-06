@@ -7,7 +7,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import typer
 
@@ -81,6 +81,34 @@ class QuantType(str, enum.Enum):
 
 # All real quantization types (excludes the CLI-only "all" sentinel).
 QUANT_TYPES = [t.value for t in QuantType if t is not QuantType.all]
+
+# A progress sink: receives one structured event dict per pipeline milestone.
+# The CLI leaves it unset — its own typer output *is* the progress display —
+# while `quantix ui` passes one in to drive the web progress view.
+ProgressFn = Optional[Callable[[dict], None]]
+
+# Polled between steps so a caller (the web UI) can stop a long pipeline.
+CancelFn = Optional[Callable[[], bool]]
+
+
+class PipelineCancelled(Exception):
+    """Raised when a `should_cancel` sink asks a pipeline to stop."""
+
+
+def _emit(on_progress: ProgressFn, event: str, **fields) -> None:
+    """Send one structured progress event, if a sink is attached."""
+    if on_progress is not None:
+        on_progress({"event": event, **fields})
+
+
+def _check_cancelled(should_cancel: CancelFn) -> None:
+    """Raise PipelineCancelled if the caller has asked us to stop.
+
+    Cancellation is cooperative and only lands between steps: a step already
+    inside llama-bench or an lm-eval task runs to completion first.
+    """
+    if should_cancel is not None and should_cancel():
+        raise PipelineCancelled
 
 
 @app.callback()
@@ -303,16 +331,39 @@ def quantize_model(
     return outfile
 
 
-def quantize_all(base_gguf: Path) -> list[Path]:
+def quantize_all(
+    base_gguf: Path,
+    on_progress: ProgressFn = None,
+    should_cancel: CancelFn = None,
+) -> list[Path]:
     """Quantize a GGUF file to every type in QUANT_TYPES.
 
     Args:
         base_gguf: Source GGUF file to quantize.
+        on_progress: Optional structured-progress sink (see ProgressFn).
+        should_cancel: Optional cancellation sink, polled between types.
 
     Returns:
         The output paths, one per entry in QUANT_TYPES, in order.
     """
-    return [quantize_model(base_gguf, quant_type) for quant_type in QUANT_TYPES]
+    total = len(QUANT_TYPES)
+    _emit(on_progress, "start", total=total, items=list(QUANT_TYPES))
+
+    outfiles = []
+    for i, quant_type in enumerate(QUANT_TYPES, start=1):
+        _check_cancelled(should_cancel)
+        _emit(on_progress, "item_start", index=i, total=total, label=quant_type)
+        step_start = time.monotonic()
+        outfile = quantize_model(base_gguf, quant_type)
+        outfiles.append(outfile)
+        _emit(
+            on_progress, "item_done", index=i, total=total, label=quant_type,
+            seconds=time.monotonic() - step_start,
+            detail=f"{outfile.stat().st_size / 1_000_000:,.0f} MB",
+        )
+
+    _emit(on_progress, "done", total=total)
+    return outfiles
 
 
 def benchmark_model(
@@ -397,6 +448,8 @@ def benchmark_all(
     gen_tokens: int = DEFAULT_GEN_TOKENS,
     repetitions: int = DEFAULT_REPETITIONS,
     ngl: int = DEFAULT_NGL,
+    on_progress: ProgressFn = None,
+    should_cancel: CancelFn = None,
 ) -> list[Path]:
     """Benchmark every GGUF file in models/gguf.
 
@@ -405,17 +458,82 @@ def benchmark_all(
         gen_tokens: Tokens to generate per test, applied to every model.
         repetitions: Repetitions per test, applied to every model.
         ngl: Number of layers to offload to the GPU, applied to every model.
+        on_progress: Optional structured-progress sink (see ProgressFn).
+        should_cancel: Optional cancellation sink, polled between models.
 
     Returns:
         The result file paths, one per .gguf file found, in sorted order.
     """
     gguf_files = sorted(DEFAULT_GGUF_DIR.glob("*.gguf"))
-    return [
-        benchmark_model(
-            f, prompt_sizes=prompt_sizes, gen_tokens=gen_tokens, repetitions=repetitions, ngl=ngl
+    total = len(gguf_files)
+    _emit(on_progress, "start", total=total, items=[_model_tag(f) for f in gguf_files])
+
+    outfiles = []
+    for i, gguf_file in enumerate(gguf_files, start=1):
+        _check_cancelled(should_cancel)
+        variant = _model_tag(gguf_file)
+        _emit(on_progress, "item_start", index=i, total=total, label=variant)
+        step_start = time.monotonic()
+        outfile = benchmark_model(
+            gguf_file, prompt_sizes=prompt_sizes, gen_tokens=gen_tokens,
+            repetitions=repetitions, ngl=ngl,
         )
-        for f in gguf_files
+        outfiles.append(outfile)
+        tg = utils.generation_throughput(str(outfile))
+        _emit(
+            on_progress, "item_done", index=i, total=total, label=variant,
+            seconds=time.monotonic() - step_start,
+            detail=f"tg{gen_tokens} {tg.get(gen_tokens, float('nan')):,.1f} tok/s",
+        )
+
+    _emit(on_progress, "done", total=total)
+    return outfiles
+
+
+def serve_command(
+    model: Path,
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_PORT,
+    ctx_size: int = DEFAULT_CTX_SIZE,
+    parallel: int = DEFAULT_PARALLEL,
+    ngl: int = DEFAULT_NGL,
+    cache_prompt: bool = False,
+) -> list[str]:
+    """Build the llama-server argv for serving `model`.
+
+    Shared by serve_model() (which runs it in the foreground) and the web UI
+    (which runs it as a managed background process), so both launch a server
+    configured identically.
+
+    Raises:
+        typer.Exit: If llama-server hasn't been built.
+    """
+    if not SERVER_BIN.exists():
+        typer.secho(
+            f"{SERVER_BIN} not found. Build llama.cpp first (see README).",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    command = [
+        str(SERVER_BIN),
+        "-m",
+        str(model),
+        "-ngl",
+        str(ngl),
+        "-c",
+        str(ctx_size),
+        "--parallel",
+        str(parallel),
+        "--host",
+        host,
+        "--port",
+        str(port),
     ]
+    if not cache_prompt:
+        command.append("--no-cache-prompt")
+    return command
 
 
 def serve_model(
@@ -448,31 +566,10 @@ def serve_model(
     Raises:
         typer.Exit: If llama-server hasn't been built.
     """
-    if not SERVER_BIN.exists():
-        typer.secho(
-            f"{SERVER_BIN} not found. Build llama.cpp first (see README).",
-            fg=typer.colors.RED,
-            err=True,
-        )
-        raise typer.Exit(code=1)
-
-    command = [
-        str(SERVER_BIN),
-        "-m",
-        str(model),
-        "-ngl",
-        str(ngl),
-        "-c",
-        str(ctx_size),
-        "--parallel",
-        str(parallel),
-        "--host",
-        host,
-        "--port",
-        str(port),
-    ]
-    if not cache_prompt:
-        command.append("--no-cache-prompt")
+    command = serve_command(
+        model, host=host, port=port, ctx_size=ctx_size, parallel=parallel,
+        ngl=ngl, cache_prompt=cache_prompt,
+    )
 
     typer.secho(f"Serving {model} on http://{host}:{port}", fg=typer.colors.CYAN)
     # Stream straight to the terminal so llama-server's own request logging
@@ -500,11 +597,18 @@ SUMMARY_CSV_FIELDS = [
     "gsm8k_retention",
 ]
 
+# The four measurement phases `run_all` puts every model through, in order.
+# Published in its pipeline_start event so a progress view can lay out a grid
+# before any results land.
+RUN_PHASES = ["throughput", "latency", "mmlu", "gsm8k"]
+
 
 def run_all(
     latency_runs: int = DEFAULT_REPETITIONS,
     limit: Optional[int] = None,
     outfile: Optional[Path] = None,
+    on_progress: ProgressFn = None,
+    should_cancel: CancelFn = None,
 ) -> Path:
     """Run the full benchmark/quality pipeline over every GGUF model and write a summary CSV.
 
@@ -521,12 +625,15 @@ def run_all(
             quick smoke tests; the full runs can take a long time).
         outfile: Path to write the summary CSV to. Defaults to
             results/processed/summary.csv.
+        on_progress: Optional structured-progress sink (see ProgressFn).
+        should_cancel: Optional cancellation sink, polled between phases.
 
     Returns:
         The path the summary CSV was written to.
 
     Raises:
         typer.Exit: If models/gguf has no .gguf files.
+        PipelineCancelled: If should_cancel asks the pipeline to stop.
     """
     gguf_files = sorted(DEFAULT_GGUF_DIR.glob("*.gguf"))
     if not gguf_files:
@@ -549,14 +656,24 @@ def run_all(
             fg=typer.colors.YELLOW,
         )
     pipeline_start = time.monotonic()
+    _emit(
+        on_progress, "pipeline_start", total=total,
+        variants=[_model_tag(f) for f in gguf_files],
+        phases=RUN_PHASES, baseline=_model_tag(base_file),
+        limit=limit, latency_runs=latency_runs,
+    )
 
     rows = {}
     for i, gguf_file in enumerate(gguf_files, start=1):
         variant = _model_tag(gguf_file)
         model_start = time.monotonic()
         typer.secho(f"\n[{i}/{total}] === {variant} ({gguf_file.name}) ===", fg=typer.colors.CYAN, bold=True)
+        _check_cancelled(should_cancel)
+        _emit(on_progress, "model_start", index=i, total=total, variant=variant,
+              file=gguf_file.name)
 
         typer.secho("  -> throughput benchmark (llama-bench)...", fg=typer.colors.WHITE)
+        _emit(on_progress, "phase_start", index=i, variant=variant, phase="throughput")
         step_start = time.monotonic()
         bench_file = benchmark_model(gguf_file)
         pp = utils.prompt_throughput(str(bench_file))
@@ -566,8 +683,15 @@ def run_all(
             f"(pp512 {pp.get(512, float('nan')):.1f} tok/s, tg128 {tg.get(128, float('nan')):.1f} tok/s)",
             fg=typer.colors.BRIGHT_BLACK,
         )
+        _emit(
+            on_progress, "phase_done", index=i, variant=variant, phase="throughput",
+            seconds=time.monotonic() - step_start,
+            detail=f"pp512 {pp.get(512, float('nan')):,.0f} · tg128 {tg.get(128, float('nan')):,.1f} tok/s",
+        )
+        _check_cancelled(should_cancel)
 
         typer.secho(f"  -> latency/memory profile ({latency_runs} requests)...", fg=typer.colors.WHITE)
+        _emit(on_progress, "phase_start", index=i, variant=variant, phase="latency")
         step_start = time.monotonic()
         latency = utils.measure_latency_stats(str(gguf_file), n_runs=latency_runs)
         typer.secho(
@@ -575,21 +699,38 @@ def run_all(
             f"(TTFT median {latency['ttft_median_ms']:.0f}ms, peak RSS {latency['peak_rss_mb']:.0f}MB)",
             fg=typer.colors.BRIGHT_BLACK,
         )
+        _emit(
+            on_progress, "phase_done", index=i, variant=variant, phase="latency",
+            seconds=time.monotonic() - step_start,
+            detail=f"TTFT {latency['ttft_median_ms']:,.0f} ms · {latency['peak_rss_mb']:,.0f} MB peak",
+        )
+        _check_cancelled(should_cancel)
 
         typer.secho("  -> MMLU eval...", fg=typer.colors.WHITE)
+        _emit(on_progress, "phase_start", index=i, variant=variant, phase="mmlu")
         step_start = time.monotonic()
         mmlu = utils.mmlu_accuracy(str(gguf_file), limit=limit)
         typer.secho(
             f"     done in {time.monotonic() - step_start:.1f}s (accuracy {mmlu:.1%})",
             fg=typer.colors.BRIGHT_BLACK,
         )
+        _emit(
+            on_progress, "phase_done", index=i, variant=variant, phase="mmlu",
+            seconds=time.monotonic() - step_start, detail=f"{mmlu:.1%} accuracy",
+        )
+        _check_cancelled(should_cancel)
 
         typer.secho("  -> GSM8K eval...", fg=typer.colors.WHITE)
+        _emit(on_progress, "phase_start", index=i, variant=variant, phase="gsm8k")
         step_start = time.monotonic()
         gsm8k = utils.gsm8k_accuracy(str(gguf_file), limit=limit)
         typer.secho(
             f"     done in {time.monotonic() - step_start:.1f}s (exact match {gsm8k:.1%})",
             fg=typer.colors.BRIGHT_BLACK,
+        )
+        _emit(
+            on_progress, "phase_done", index=i, variant=variant, phase="gsm8k",
+            seconds=time.monotonic() - step_start, detail=f"{gsm8k:.1%} exact match",
         )
 
         rows[variant] = {
@@ -612,6 +753,10 @@ def run_all(
             f"[{i}/{total}] {variant} complete in {time.monotonic() - model_start:.1f}s "
             f"({total - i} model{'s' if total - i != 1 else ''} remaining)",
             fg=typer.colors.GREEN,
+        )
+        _emit(
+            on_progress, "model_done", index=i, total=total, variant=variant,
+            seconds=time.monotonic() - model_start, row=rows[variant],
         )
 
     base_variant = _model_tag(base_file)
@@ -657,6 +802,10 @@ def run_all(
         )
 
     typer.secho(f"\nDone: {outfile}", fg=typer.colors.GREEN)
+    _emit(
+        on_progress, "pipeline_done", outfile=str(outfile), seconds=elapsed_total,
+        rows=[rows[v] for v in ordered_variants],
+    )
     return outfile
 
 
@@ -817,6 +966,34 @@ def convert(
 ):
     """Convert a local Hugging Face model directory to a GGUF file."""
     convert_to_gguf(model_dir, outfile=outfile, outtype=outtype.value)
+
+
+@app.command()
+def ui(
+    host: str = typer.Option("127.0.0.1", "--host", help="Address to bind the UI to."),
+    port: int = typer.Option(8000, "--port", help="Port to serve the UI on."),
+    open_browser: bool = typer.Option(
+        True, "--open/--no-open", help="Open a browser window on startup."
+    ),
+):
+    """Launch the local web UI for driving Quantix from a browser."""
+    try:
+        import webui
+    except ImportError as exc:
+        typer.secho(
+            f"The web UI needs the `ui` extra: pip install -e '.[ui]'  ({exc})",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    typer.secho(f"Quantix UI on http://{host}:{port}", fg=typer.colors.CYAN, bold=True)
+    typer.secho(
+        "Verbose llama.cpp output stays here; the browser shows phase progress. "
+        "Ctrl+C stops the UI and any job it is running.",
+        fg=typer.colors.BRIGHT_BLACK,
+    )
+    webui.serve_ui(host=host, port=port, open_browser=open_browser)
 
 
 @app.command()
