@@ -7,7 +7,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, List, Optional, Sequence
 
 import typer
 
@@ -81,6 +81,14 @@ class QuantType(str, enum.Enum):
 
 # All real quantization types (excludes the CLI-only "all" sentinel).
 QUANT_TYPES = [t.value for t in QuantType if t is not QuantType.all]
+
+# Outtypes that leave the weights at full precision, and so are the only
+# legitimate *source* for llama-quantize. Quantizing an already-quantized file
+# compounds the error of both passes, and the second pass has no original
+# weights left to choose its scales from, so the result is strictly worse than
+# quantizing the base file directly. "q8_0"/"tq*_0" are in GGUF_OUTTYPES
+# because convert_hf_to_gguf.py can emit them, but they are quantized already.
+BASE_OUTTYPES = ["f32", "f16", "bf16"]
 
 # A progress sink: receives one structured event dict per pipeline milestone.
 # The CLI leaves it unset — its own typer output *is* the progress display —
@@ -268,6 +276,17 @@ def _model_tag(gguf_file: Path) -> str:
     return stem
 
 
+def is_base_gguf(gguf_file: Path) -> bool:
+    """True if this GGUF still holds full-precision weights, so it can be quantized.
+
+    Everything else in models/gguf is an *output* of quantization. Re-quantizing
+    one stacks a second lossy pass on weights that already lost information, so
+    the callers that offer quantization (the web UI, `quantize --all`) use this
+    to keep the base file as the only source.
+    """
+    return _model_tag(gguf_file).lower() in BASE_OUTTYPES
+
+
 def quantize_model(
     base_gguf: Path,
     quant_type: str,
@@ -297,6 +316,17 @@ def quantize_model(
             err=True,
         )
         raise typer.Exit(code=1)
+
+    if not is_base_gguf(base_gguf):
+        # Not fatal on the CLI — requantizing is occasionally a deliberate
+        # experiment — but it is never what someone comparing variants wants.
+        typer.secho(
+            f"Warning: {base_gguf.name} is already quantized ({_model_tag(base_gguf)}); "
+            f"{quant_type} would be a second lossy pass over lossy weights. "
+            "Quantize the full-precision base file for a comparable result.",
+            fg=typer.colors.YELLOW,
+            err=True,
+        )
 
     if not QUANTIZE_BIN.exists():
         typer.secho(
@@ -597,20 +627,107 @@ SUMMARY_CSV_FIELDS = [
     "gsm8k_retention",
 ]
 
-# The four measurement phases `run_all` puts every model through, in order.
+# The measurement phases `run_all` can put a model through, in run order.
 # Published in its pipeline_start event so a progress view can lay out a grid
 # before any results land.
 RUN_PHASES = ["throughput", "latency", "mmlu", "gsm8k"]
+
+# What each phase costs and which summary columns it fills. Callers that let a
+# user pick phases (the web UI) render this directly, and run_all uses `fields`
+# to blank the columns of any phase that was skipped, so a partial run still
+# writes the full SUMMARY_CSV_FIELDS header and stays loadable by every reader.
+PHASE_METRICS = {
+    "throughput": {
+        "label": "Throughput",
+        "summary": "Prompt-processing and token-generation rates from llama-bench.",
+        "metrics": ["pp128", "pp512", "pp2048", "tg128"],
+        "fields": ["pp128_tps", "pp512_tps", "pp2048_tps", "tg128_tps"],
+        "cost": "fast",
+    },
+    "latency": {
+        "label": "Latency & memory",
+        "summary": "Time-to-first-token, end-to-end latency, and peak resident memory.",
+        "metrics": ["TTFT p50", "TTFT p95", "E2E p50", "peak RSS"],
+        "fields": ["ttft_median_ms", "ttft_p95_ms", "e2e_median_ms", "peak_rss_mb"],
+        "cost": "fast",
+    },
+    "mmlu": {
+        "label": "MMLU accuracy",
+        "summary": "Multiple-choice knowledge accuracy, and its retention against the baseline.",
+        "metrics": ["MMLU accuracy", "MMLU retention"],
+        "fields": ["mmlu_acc", "mmlu_retention"],
+        "cost": "slow",
+    },
+    "gsm8k": {
+        "label": "GSM8K exact match",
+        "summary": "Grade-school math exact match, and its retention against the baseline.",
+        "metrics": ["GSM8K exact match", "GSM8K retention"],
+        "fields": ["gsm8k_em", "gsm8k_retention"],
+        "cost": "slow",
+    },
+}
+
+# Columns every run fills regardless of the phases chosen: both come from the
+# file on disk, so they cost a stat() rather than a measurement.
+ALWAYS_MEASURED_FIELDS = ["variant", "size_mb", "compression_ratio"]
+
+
+def resolve_phases(phases: Optional[Sequence[str]]) -> list[str]:
+    """Normalize a requested phase selection into RUN_PHASES order.
+
+    Args:
+        phases: Phase names to run, in any order, or None for all of them.
+
+    Returns:
+        The selected phases in the canonical run order.
+
+    Raises:
+        typer.Exit: If a name isn't a phase, or the selection is empty.
+    """
+    if phases is None:
+        return list(RUN_PHASES)
+
+    requested = list(dict.fromkeys(phases))
+    unknown = [p for p in requested if p not in RUN_PHASES]
+    if unknown:
+        typer.secho(
+            f"Unknown phase(s): {', '.join(unknown)}. Choose from: {', '.join(RUN_PHASES)}.",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    selected = [p for p in RUN_PHASES if p in requested]
+    if not selected:
+        typer.secho(
+            f"Select at least one phase to measure ({', '.join(RUN_PHASES)}).",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    return selected
+
+
+def _retention(score: float, baseline: float) -> Optional[float]:
+    """Fraction of the baseline's score a variant keeps, or None if undefined.
+
+    A baseline of zero has no meaningful retention to express — it happens
+    when `--limit` is small enough that the F16 model scores 0 on a smoke
+    test — so the column is left empty rather than dividing by zero.
+    """
+    if not baseline:
+        return None
+    return score / baseline
 
 
 def run_all(
     latency_runs: int = DEFAULT_REPETITIONS,
     limit: Optional[int] = None,
     outfile: Optional[Path] = None,
+    phases: Optional[Sequence[str]] = None,
     on_progress: ProgressFn = None,
     should_cancel: CancelFn = None,
 ) -> Path:
-    """Run the full benchmark/quality pipeline over every GGUF model and write a summary CSV.
+    """Run the selected measurement phases over every GGUF model and write a summary CSV.
 
     For each .gguf file in models/gguf, this reuses benchmark_model() (via
     llama-bench) for throughput, utils.measure_latency_stats() for latency
@@ -620,11 +737,15 @@ def run_all(
 
     Args:
         latency_runs: Number of latency samples per model (see
-            measure_latency_stats()'s n_runs).
+            measure_latency_stats()'s n_runs). Ignored unless the "latency"
+            phase is selected.
         limit: Optional cap on MMLU/GSM8K examples per subject/task (for
             quick smoke tests; the full runs can take a long time).
         outfile: Path to write the summary CSV to. Defaults to
             results/processed/summary.csv.
+        phases: Which of RUN_PHASES to measure, or None for all of them. The
+            columns of a skipped phase are written empty, so the CSV keeps its
+            full header either way.
         on_progress: Optional structured-progress sink (see ProgressFn).
         should_cancel: Optional cancellation sink, polled between phases.
 
@@ -632,9 +753,12 @@ def run_all(
         The path the summary CSV was written to.
 
     Raises:
-        typer.Exit: If models/gguf has no .gguf files.
+        typer.Exit: If models/gguf has no .gguf files, or `phases` names a
+            phase that doesn't exist.
         PipelineCancelled: If should_cancel asks the pipeline to stop.
     """
+    selected = resolve_phases(phases)
+
     gguf_files = sorted(DEFAULT_GGUF_DIR.glob("*.gguf"))
     if not gguf_files:
         typer.secho(f"No .gguf files found in {DEFAULT_GGUF_DIR}.", fg=typer.colors.RED, err=True)
@@ -645,12 +769,13 @@ def run_all(
 
     total = len(gguf_files)
     typer.secho(
-        f"\nRunning full pipeline on {total} model{'s' if total != 1 else ''} "
+        f"\nRunning {len(selected)} phase{'s' if len(selected) != 1 else ''} "
+        f"({', '.join(selected)}) on {total} model{'s' if total != 1 else ''} "
         f"from {DEFAULT_GGUF_DIR} (baseline: {_model_tag(base_file)})",
         fg=typer.colors.MAGENTA,
         bold=True,
     )
-    if limit is not None:
+    if limit is not None and {"mmlu", "gsm8k"} & set(selected):
         typer.secho(
             f"Quality evals capped at {limit} example(s)/subject (smoke-test mode).",
             fg=typer.colors.YELLOW,
@@ -659,7 +784,7 @@ def run_all(
     _emit(
         on_progress, "pipeline_start", total=total,
         variants=[_model_tag(f) for f in gguf_files],
-        phases=RUN_PHASES, baseline=_model_tag(base_file),
+        phases=selected, baseline=_model_tag(base_file),
         limit=limit, latency_runs=latency_runs,
     )
 
@@ -670,84 +795,96 @@ def run_all(
         typer.secho(f"\n[{i}/{total}] === {variant} ({gguf_file.name}) ===", fg=typer.colors.CYAN, bold=True)
         _check_cancelled(should_cancel)
         _emit(on_progress, "model_start", index=i, total=total, variant=variant,
-              file=gguf_file.name)
+              file=gguf_file.name, phases=selected)
 
-        typer.secho("  -> throughput benchmark (llama-bench)...", fg=typer.colors.WHITE)
-        _emit(on_progress, "phase_start", index=i, variant=variant, phase="throughput")
-        step_start = time.monotonic()
-        bench_file = benchmark_model(gguf_file)
-        pp = utils.prompt_throughput(str(bench_file))
-        tg = utils.generation_throughput(str(bench_file))
-        typer.secho(
-            f"     done in {time.monotonic() - step_start:.1f}s "
-            f"(pp512 {pp.get(512, float('nan')):.1f} tok/s, tg128 {tg.get(128, float('nan')):.1f} tok/s)",
-            fg=typer.colors.BRIGHT_BLACK,
-        )
-        _emit(
-            on_progress, "phase_done", index=i, variant=variant, phase="throughput",
-            seconds=time.monotonic() - step_start,
-            detail=f"pp512 {pp.get(512, float('nan')):,.0f} · tg128 {tg.get(128, float('nan')):,.1f} tok/s",
-        )
-        _check_cancelled(should_cancel)
-
-        typer.secho(f"  -> latency/memory profile ({latency_runs} requests)...", fg=typer.colors.WHITE)
-        _emit(on_progress, "phase_start", index=i, variant=variant, phase="latency")
-        step_start = time.monotonic()
-        latency = utils.measure_latency_stats(str(gguf_file), n_runs=latency_runs)
-        typer.secho(
-            f"     done in {time.monotonic() - step_start:.1f}s "
-            f"(TTFT median {latency['ttft_median_ms']:.0f}ms, peak RSS {latency['peak_rss_mb']:.0f}MB)",
-            fg=typer.colors.BRIGHT_BLACK,
-        )
-        _emit(
-            on_progress, "phase_done", index=i, variant=variant, phase="latency",
-            seconds=time.monotonic() - step_start,
-            detail=f"TTFT {latency['ttft_median_ms']:,.0f} ms · {latency['peak_rss_mb']:,.0f} MB peak",
-        )
-        _check_cancelled(should_cancel)
-
-        typer.secho("  -> MMLU eval...", fg=typer.colors.WHITE)
-        _emit(on_progress, "phase_start", index=i, variant=variant, phase="mmlu")
-        step_start = time.monotonic()
-        mmlu = utils.mmlu_accuracy(str(gguf_file), limit=limit)
-        typer.secho(
-            f"     done in {time.monotonic() - step_start:.1f}s (accuracy {mmlu:.1%})",
-            fg=typer.colors.BRIGHT_BLACK,
-        )
-        _emit(
-            on_progress, "phase_done", index=i, variant=variant, phase="mmlu",
-            seconds=time.monotonic() - step_start, detail=f"{mmlu:.1%} accuracy",
-        )
-        _check_cancelled(should_cancel)
-
-        typer.secho("  -> GSM8K eval...", fg=typer.colors.WHITE)
-        _emit(on_progress, "phase_start", index=i, variant=variant, phase="gsm8k")
-        step_start = time.monotonic()
-        gsm8k = utils.gsm8k_accuracy(str(gguf_file), limit=limit)
-        typer.secho(
-            f"     done in {time.monotonic() - step_start:.1f}s (exact match {gsm8k:.1%})",
-            fg=typer.colors.BRIGHT_BLACK,
-        )
-        _emit(
-            on_progress, "phase_done", index=i, variant=variant, phase="gsm8k",
-            seconds=time.monotonic() - step_start, detail=f"{gsm8k:.1%} exact match",
-        )
-
-        rows[variant] = {
+        # Every column a skipped phase would have filled stays None, so the row
+        # is shaped the same whichever phases ran.
+        row = {
             "variant": variant,
             "size_mb": gguf_file.stat().st_size / 1_000_000,
             "compression_ratio": utils.compression_ratio(str(gguf_file), str(base_file)),
-            "pp128_tps": pp.get(128),
-            "pp512_tps": pp.get(512),
-            "pp2048_tps": pp.get(2048),
-            "tg128_tps": tg.get(128),
-            "ttft_median_ms": latency["ttft_median_ms"],
-            "ttft_p95_ms": latency["ttft_p95_ms"],
-            "e2e_median_ms": latency["e2e_median_ms"],
-            "peak_rss_mb": latency["peak_rss_mb"],
-            "mmlu_acc": mmlu,
-            "gsm8k_em": gsm8k,
         }
+        for phase in RUN_PHASES:
+            row.update({field: None for field in PHASE_METRICS[phase]["fields"]})
+
+        if "throughput" in selected:
+            typer.secho("  -> throughput benchmark (llama-bench)...", fg=typer.colors.WHITE)
+            _emit(on_progress, "phase_start", index=i, variant=variant, phase="throughput")
+            step_start = time.monotonic()
+            bench_file = benchmark_model(gguf_file)
+            pp = utils.prompt_throughput(str(bench_file))
+            tg = utils.generation_throughput(str(bench_file))
+            row.update(
+                pp128_tps=pp.get(128), pp512_tps=pp.get(512),
+                pp2048_tps=pp.get(2048), tg128_tps=tg.get(128),
+            )
+            typer.secho(
+                f"     done in {time.monotonic() - step_start:.1f}s "
+                f"(pp512 {pp.get(512, float('nan')):.1f} tok/s, tg128 {tg.get(128, float('nan')):.1f} tok/s)",
+                fg=typer.colors.BRIGHT_BLACK,
+            )
+            _emit(
+                on_progress, "phase_done", index=i, variant=variant, phase="throughput",
+                seconds=time.monotonic() - step_start,
+                detail=f"pp512 {pp.get(512, float('nan')):,.0f} · tg128 {tg.get(128, float('nan')):,.1f} tok/s",
+            )
+            _check_cancelled(should_cancel)
+
+        if "latency" in selected:
+            typer.secho(f"  -> latency/memory profile ({latency_runs} requests)...", fg=typer.colors.WHITE)
+            _emit(on_progress, "phase_start", index=i, variant=variant, phase="latency")
+            step_start = time.monotonic()
+            latency = utils.measure_latency_stats(str(gguf_file), n_runs=latency_runs)
+            row.update(
+                ttft_median_ms=latency["ttft_median_ms"],
+                ttft_p95_ms=latency["ttft_p95_ms"],
+                e2e_median_ms=latency["e2e_median_ms"],
+                peak_rss_mb=latency["peak_rss_mb"],
+            )
+            typer.secho(
+                f"     done in {time.monotonic() - step_start:.1f}s "
+                f"(TTFT median {latency['ttft_median_ms']:.0f}ms, peak RSS {latency['peak_rss_mb']:.0f}MB)",
+                fg=typer.colors.BRIGHT_BLACK,
+            )
+            _emit(
+                on_progress, "phase_done", index=i, variant=variant, phase="latency",
+                seconds=time.monotonic() - step_start,
+                detail=f"TTFT {latency['ttft_median_ms']:,.0f} ms · {latency['peak_rss_mb']:,.0f} MB peak",
+            )
+            _check_cancelled(should_cancel)
+
+        if "mmlu" in selected:
+            typer.secho("  -> MMLU eval...", fg=typer.colors.WHITE)
+            _emit(on_progress, "phase_start", index=i, variant=variant, phase="mmlu")
+            step_start = time.monotonic()
+            mmlu = utils.mmlu_accuracy(str(gguf_file), limit=limit)
+            row["mmlu_acc"] = mmlu
+            typer.secho(
+                f"     done in {time.monotonic() - step_start:.1f}s (accuracy {mmlu:.1%})",
+                fg=typer.colors.BRIGHT_BLACK,
+            )
+            _emit(
+                on_progress, "phase_done", index=i, variant=variant, phase="mmlu",
+                seconds=time.monotonic() - step_start, detail=f"{mmlu:.1%} accuracy",
+            )
+            _check_cancelled(should_cancel)
+
+        if "gsm8k" in selected:
+            typer.secho("  -> GSM8K eval...", fg=typer.colors.WHITE)
+            _emit(on_progress, "phase_start", index=i, variant=variant, phase="gsm8k")
+            step_start = time.monotonic()
+            gsm8k = utils.gsm8k_accuracy(str(gguf_file), limit=limit)
+            row["gsm8k_em"] = gsm8k
+            typer.secho(
+                f"     done in {time.monotonic() - step_start:.1f}s (exact match {gsm8k:.1%})",
+                fg=typer.colors.BRIGHT_BLACK,
+            )
+            _emit(
+                on_progress, "phase_done", index=i, variant=variant, phase="gsm8k",
+                seconds=time.monotonic() - step_start, detail=f"{gsm8k:.1%} exact match",
+            )
+
+        rows[variant] = row
 
         typer.secho(
             f"[{i}/{total}] {variant} complete in {time.monotonic() - model_start:.1f}s "
@@ -759,12 +896,13 @@ def run_all(
             seconds=time.monotonic() - model_start, row=rows[variant],
         )
 
-    base_variant = _model_tag(base_file)
-    base_mmlu = rows[base_variant]["mmlu_acc"]
-    base_gsm8k = rows[base_variant]["gsm8k_em"]
-    for row in rows.values():
-        row["mmlu_retention"] = row["mmlu_acc"] / base_mmlu
-        row["gsm8k_retention"] = row["gsm8k_em"] / base_gsm8k
+    base_row = rows[_model_tag(base_file)]
+    if "mmlu" in selected:
+        for row in rows.values():
+            row["mmlu_retention"] = _retention(row["mmlu_acc"], base_row["mmlu_acc"])
+    if "gsm8k" in selected:
+        for row in rows.values():
+            row["gsm8k_retention"] = _retention(row["gsm8k_em"], base_row["gsm8k_em"])
 
     if outfile is None:
         outfile = DEFAULT_PROCESSED_DIR / "summary.csv"
@@ -787,6 +925,11 @@ def run_all(
         fg=typer.colors.MAGENTA,
         bold=True,
     )
+
+    def _cell(value: Optional[float], width: int, spec: str) -> str:
+        """Right-align a measurement, or "n/a" when its phase didn't run."""
+        return f"{value:>{width}{spec}}" if value is not None else f"{'n/a':>{width}}"
+
     typer.secho(
         f"{'variant':<10} {'size (MB)':>10} {'ratio':>7} {'pp512':>9} {'tg128':>9} "
         f"{'mmlu ret.':>10} {'gsm8k ret.':>11}",
@@ -797,14 +940,14 @@ def run_all(
         row = rows[variant]
         typer.secho(
             f"{variant:<10} {row['size_mb']:>10.1f} {row['compression_ratio']:>6.2f}x "
-            f"{row['pp512_tps'] or 0:>9.1f} {row['tg128_tps'] or 0:>9.1f} "
-            f"{row['mmlu_retention']:>9.1%} {row['gsm8k_retention']:>10.1%}",
+            f"{_cell(row['pp512_tps'], 9, '.1f')} {_cell(row['tg128_tps'], 9, '.1f')} "
+            f"{_cell(row['mmlu_retention'], 9, '.1%')} {_cell(row['gsm8k_retention'], 10, '.1%')}",
         )
 
     typer.secho(f"\nDone: {outfile}", fg=typer.colors.GREEN)
     _emit(
         on_progress, "pipeline_done", outfile=str(outfile), seconds=elapsed_total,
-        rows=[rows[v] for v in ordered_variants],
+        rows=[rows[v] for v in ordered_variants], phases=selected,
     )
     return outfile
 
@@ -943,9 +1086,22 @@ def run_command(
         "-o",
         help="Path to write the summary CSV to (default: results/processed/summary.csv).",
     ),
+    phase: Optional[List[str]] = typer.Option(
+        None,
+        "--phase",
+        "-p",
+        help=(
+            "Measurement phase to run; repeat to pick several. "
+            f"Choices: {', '.join(RUN_PHASES)}. Default: all of them."
+        ),
+    ),
 ):
-    """Benchmark, latency-test, and evaluate every GGUF model, writing one summary CSV."""
-    run_all(latency_runs=latency_runs, limit=limit, outfile=outfile)
+    """Benchmark, latency-test, and evaluate every GGUF model, writing one summary CSV.
+
+    Pass --phase to measure only part of the set: the columns of a skipped
+    phase are written empty, and the CSV keeps its full header either way.
+    """
+    run_all(latency_runs=latency_runs, limit=limit, outfile=outfile, phases=phase or None)
 
 
 @app.command()

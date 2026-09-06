@@ -28,10 +28,20 @@
 </nav>
 
 <main>
-  <!-- ------------------------------------------------------------------ -->
+  <!-- ================================================================== -->
+  <!-- Models: get a base model on disk, then fan it out into variants.    -->
+  <!-- ================================================================== -->
   <section class="panel is-active" data-panel="models">
+
+    <ol class="flow" aria-label="How a comparison is built">
+      <li><strong>Download</strong> a Hugging Face checkout</li>
+      <li><strong>Convert</strong> it to a full-precision GGUF</li>
+      <li><strong>Quantize</strong> that base into variants</li>
+      <li><strong>Measure</strong> and compare them</li>
+    </ol>
+
     <div class="card">
-      <h2>Download from Hugging Face</h2>
+      <h2>1 · Download from Hugging Face</h2>
       <p class="hint">Fetches a repo into <code>models/hf/&lt;name&gt;</code> with the <code>hf</code> CLI.</p>
       <div class="row">
         <label class="field grow">
@@ -47,27 +57,45 @@
     </div>
 
     <div class="card">
-      <h2>Hugging Face checkouts</h2>
-      <p class="hint">Convert a checkout to GGUF before quantizing it.</p>
+      <h2>2 · Convert to GGUF</h2>
+      <p class="hint">
+        Convert a checkout at full precision — that file becomes the base every
+        variant is quantized from, and the baseline every result is measured against.
+      </p>
       <div id="hf-list" class="list"></div>
     </div>
 
-    <div class="card">
-      <h2>GGUF models</h2>
-      <p class="hint">Quantize the F16 base to one type, or to the full ladder in one go.</p>
-      <div id="gguf-list" class="list"></div>
+    <div class="card wide">
+      <h2>3 · Quantize the base</h2>
+      <p class="hint">
+        Only the full-precision base can be quantized. A quantized file has already
+        lost the weights a second pass would need, so re-quantizing one produces a
+        worse model than going back to the base — the derived variants below are
+        read-only for that reason.
+      </p>
+      <div id="gguf-base-list" class="list"></div>
+      <h3 class="subhead">Derived variants</h3>
+      <div id="gguf-derived-list" class="list"></div>
     </div>
   </section>
 
-  <!-- ------------------------------------------------------------------ -->
+  <!-- ================================================================== -->
+  <!-- Measure: pick metrics, run the pipeline.                            -->
+  <!-- ================================================================== -->
   <section class="panel" data-panel="measure">
-    <div class="card accent">
-      <h2>Full pipeline</h2>
+    <div class="card accent wide">
+      <h2>Measurement run</h2>
       <p class="hint">
-        Every GGUF in <code>models/gguf</code> through all four phases — throughput,
-        latency &amp; memory, MMLU, GSM8K — then writes
-        <code>results/processed/summary.csv</code>.
+        Puts every GGUF in <code>models/gguf</code> through the measurements you pick
+        below and writes <code>results/processed/summary.csv</code>. Deselecting a
+        measurement skips it entirely — its columns are written empty, so the CSV
+        still loads everywhere.
       </p>
+
+      <fieldset class="metric-picker" id="phase-picker">
+        <legend>What to measure</legend>
+      </fieldset>
+
       <div class="row">
         <label class="field">
           <span>Latency samples</span>
@@ -77,14 +105,21 @@
           <span>Eval limit <em>blank = full</em></span>
           <input id="run-limit" type="number" min="1" placeholder="full dataset">
         </label>
-        <button class="btn filled" id="run-start">Start full pipeline</button>
+        <div class="field grow">
+          <span>Estimated scope</span>
+          <output id="run-scope" class="scope"></output>
+        </div>
+        <button class="btn filled" id="run-start">Start run</button>
       </div>
       <p class="warn" id="run-warning"></p>
     </div>
 
-    <div class="card">
+    <div class="card wide">
       <h2>Throughput benchmark only</h2>
-      <p class="hint">llama-bench per model, written to <code>results/raw/&lt;variant&gt;_bench.json</code>.</p>
+      <p class="hint">
+        llama-bench on its own, written to <code>results/raw/&lt;variant&gt;_bench.json</code>.
+        Use it to re-measure throughput without touching the quality evals.
+      </p>
       <div class="row">
         <label class="field">
           <span>Prompt sizes</span>
@@ -114,47 +149,108 @@
     </div>
   </section>
 
-  <!-- ------------------------------------------------------------------ -->
+  <!-- ================================================================== -->
+  <!-- Results: charts, the summary table, and the raw llama-bench JSON.   -->
+  <!-- ================================================================== -->
   <section class="panel" data-panel="results">
-    <div class="card">
-      <h2>Summary CSVs</h2>
+
+    <!-- One filter row, above everything it scopes. -->
+    <div class="card wide toolbar">
       <div class="row">
         <label class="field grow">
-          <span>Loaded file</span>
+          <span>Summary CSV</span>
           <select id="summary-select"></select>
         </label>
-        <button class="btn" id="summary-download">Download CSV</button>
-        <label class="btn" for="summary-upload-input">Upload CSV</label>
+        <button class="btn" id="summary-download">Download</button>
+        <label class="btn" for="summary-upload-input">Upload</label>
         <input id="summary-upload-input" type="file" accept=".csv" hidden>
         <button class="btn filled" id="plot-start">Generate figures</button>
       </div>
-      <p class="hint" id="summary-meta"></p>
+      <div class="row filter-row">
+        <div class="field grow">
+          <span>Variants shown <em>click to hide</em></span>
+          <div id="variant-filter" class="variant-filter"></div>
+        </div>
+      </div>
+      <p class="hint compact" id="summary-meta"></p>
     </div>
 
-    <div class="card wide">
-      <h2>Measurements</h2>
-      <div class="table-scroll">
-        <table id="summary-table" class="data"></table>
+    <nav class="subtabs wide" role="tablist" aria-label="Results view">
+      <button class="subtab is-active" role="tab" data-view="charts">Charts</button>
+      <button class="subtab" role="tab" data-view="table">Table</button>
+      <button class="subtab" role="tab" data-view="raw">Raw runs</button>
+    </nav>
+
+    <!-- ---- charts ---------------------------------------------------- -->
+    <div class="view is-active wide" data-view="charts">
+      <div id="stat-tiles" class="stat-tiles"></div>
+      <div id="chart-grid" class="chart-grid"></div>
+    </div>
+
+    <!-- ---- table ----------------------------------------------------- -->
+    <div class="view wide" data-view="table">
+      <div class="card">
+        <h2>Measurements</h2>
+        <p class="hint">
+          Every column of the loaded summary. Empty cells are measurements the run
+          skipped; F16 is the baseline for every ratio and retention figure.
+        </p>
+        <div class="table-scroll">
+          <table id="summary-table" class="data"></table>
+        </div>
+      </div>
+    </div>
+
+    <!-- ---- raw llama-bench JSON -------------------------------------- -->
+    <div class="view wide" data-view="raw">
+      <div class="card">
+        <h2>Benchmark runs</h2>
+        <p class="hint">
+          One row per <code>results/raw/*_bench.json</code> — the raw llama-bench
+          output the throughput columns are derived from.
+        </p>
+        <div class="row">
+          <button class="btn small" id="raw-refresh">Refresh</button>
+        </div>
+        <div id="raw-env" class="env-strip"></div>
+        <div class="table-scroll">
+          <table id="raw-runs-table" class="data"></table>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Individual test rows</h2>
+        <p class="hint">
+          Each timed test inside those files. <strong>CV</strong> is the coefficient of
+          variation across repetitions — under about 2% the machine was quiet and the
+          mean is trustworthy; well above it, something else was competing for the GPU.
+        </p>
+        <div class="table-scroll">
+          <table id="raw-tests-table" class="data"></table>
+        </div>
       </div>
     </div>
   </section>
 
-  <!-- ------------------------------------------------------------------ -->
+  <!-- ================================================================== -->
+  <!-- Figures: the publication-quality matplotlib output.                 -->
+  <!-- ================================================================== -->
   <section class="panel" data-panel="figures">
-    <div class="card">
-      <h2>Figures</h2>
+    <div class="card wide">
+      <h2>Publication figures</h2>
       <p class="hint">
-        Rendered by <code>scripts/plot_results.py</code> into <code>results/figures</code>.
-        Generate them from the Results tab after a run.
+        Rendered by <code>scripts/plot_results.py</code> into <code>results/figures</code>
+        for papers and slides. Click any figure to open it full-screen, where the
+        scroll wheel zooms and dragging pans. The Charts view has the same data live.
       </p>
       <div class="row">
         <button class="btn" id="figures-refresh">Refresh</button>
       </div>
     </div>
-    <div id="figure-grid" class="figure-grid"></div>
+    <div id="figure-grid" class="figure-grid wide"></div>
   </section>
 
-  <!-- ------------------------------------------------------------------ -->
+  <!-- ================================================================== -->
   <section class="panel" data-panel="serve">
     <div class="card">
       <h2>Serve a model</h2>
@@ -203,6 +299,27 @@
   </section>
 </main>
 
+<!-- Full-screen viewer: a live chart, or a figure with wheel-zoom and drag-pan -->
+<div id="viewer" class="viewer is-hidden" role="dialog" aria-modal="true" aria-labelledby="viewer-title" hidden>
+  <div class="viewer-head">
+    <div>
+      <strong id="viewer-title"></strong>
+      <span id="viewer-sub" class="viewer-sub"></span>
+    </div>
+    <div class="viewer-actions">
+      <div id="viewer-zoom" class="zoom-controls" hidden>
+        <button class="btn small" data-zoom="out" aria-label="Zoom out">−</button>
+        <output id="viewer-scale" class="mono">100%</output>
+        <button class="btn small" data-zoom="in" aria-label="Zoom in">+</button>
+        <button class="btn small ghost" data-zoom="reset">Fit</button>
+      </div>
+      <a id="viewer-download" class="btn small" hidden download>PDF</a>
+      <button class="btn small ghost" id="viewer-close" aria-label="Close">Close</button>
+    </div>
+  </div>
+  <div id="viewer-stage" class="viewer-stage"></div>
+</div>
+
 <!-- Job progress dock: visible whenever a job is running or has just ended -->
 <aside id="dock" class="dock is-hidden" aria-live="polite">
   <div class="dock-head">
@@ -229,6 +346,7 @@
 
 <div id="toasts" class="toasts" aria-live="assertive"></div>
 
+<script src="/charts.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

@@ -340,7 +340,11 @@ def api_status() -> dict:
             "parallel": quantix.DEFAULT_PARALLEL,
             "quant_types": quantix.QUANT_TYPES,
             "outtypes": quantix.GGUF_OUTTYPES,
+            "base_outtypes": quantix.BASE_OUTTYPES,
             "phases": quantix.RUN_PHASES,
+            # Drives the metric picker on the Measure tab: each phase's label,
+            # what it costs, and the columns it fills.
+            "phase_metrics": quantix.PHASE_METRICS,
         },
     }
 
@@ -360,17 +364,29 @@ def api_models() -> dict:
                 "size_mb": sum(f.stat().st_size for f in weights) / 1_000_000,
             })
 
-    gguf = [
-        {
+    files = _gguf_files()
+    # Sizes are quoted against the base file of the same model, so a quantized
+    # file can show what it actually bought without the UI re-deriving it.
+    base_size = {
+        quantix._model_name(f): f.stat().st_size
+        for f in files if quantix.is_base_gguf(f)
+    }
+    gguf = []
+    for f in files:
+        model = quantix._model_name(f)
+        size = f.stat().st_size
+        base = base_size.get(model)
+        gguf.append({
             "name": f.name,
             "path": str(f),
             "variant": quantix._model_tag(f),
-            "model": quantix._model_name(f),
-            "size_mb": f.stat().st_size / 1_000_000,
-        }
-        for f in _gguf_files()
-    ]
-    gguf.sort(key=lambda g: _variant_sort_key(g["variant"]))
+            "model": model,
+            "size_mb": size / 1_000_000,
+            # Only a full-precision file may be quantized; see is_base_gguf.
+            "is_base": quantix.is_base_gguf(f),
+            "compression_ratio": (base / size) if base else None,
+        })
+    gguf.sort(key=lambda g: (g["model"], _variant_sort_key(g["variant"])))
     return {"hf": hf, "gguf": gguf}
 
 
@@ -419,6 +435,21 @@ async def job_quantize(request: Request) -> dict:
     path = Path(model)
     if not path.is_file():
         raise HTTPException(status_code=400, detail=f"{model} not found.")
+
+    # Quantization always starts from the full-precision file. Re-quantizing an
+    # already-quantized one stacks a second lossy pass on weights whose
+    # originals are gone, so the result is worse than quantizing the base
+    # directly — and it would silently overwrite a sibling variant's file.
+    if not quantix.is_base_gguf(path):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"{path.name} is already quantized ({quantix._model_tag(path)}). "
+                "Quantize the full-precision base file "
+                f"({', '.join(t.upper() for t in quantix.BASE_OUTTYPES)}) instead — "
+                "every variant should come from the same original weights."
+            ),
+        )
 
     if quant_type == "all":
         return _start_job(
@@ -483,15 +514,30 @@ async def job_run(request: Request) -> dict:
             detail="No GGUF files in models/gguf — download, convert and quantize a model first.",
         )
 
+    # An empty/absent selection means "everything", matching the CLI default.
+    requested = body.get("phases") or None
+    if requested is not None:
+        unknown = [p for p in requested if p not in quantix.RUN_PHASES]
+        if unknown:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unknown measurement(s): {', '.join(unknown)}.",
+            )
+    phases = [p for p in quantix.RUN_PHASES if requested is None or p in requested]
+
+    label = "Full pipeline" if len(phases) == len(quantix.RUN_PHASES) else (
+        ", ".join(quantix.PHASE_METRICS[p]["label"] for p in phases)
+    )
     return _start_job(
-        "run", f"Full pipeline · {len(files)} models", "grid",
+        "run", f"{label} · {len(files)} models", "grid",
         target=lambda p, c: quantix.run_all(
             latency_runs=latency_runs, limit=limit,
             outfile=Path(outfile) if outfile else None,
-            on_progress=p, should_cancel=c,
+            phases=phases, on_progress=p, should_cancel=c,
         ),
         limit=limit,
         latency_runs=latency_runs,
+        selected_phases=phases,
     )
 
 
@@ -637,6 +683,121 @@ def api_download_summary(path: str) -> FileResponse:
     return FileResponse(target, media_type="text/csv", filename=target.name)
 
 
+# --------------------------------------------------------------------------
+# Raw llama-bench JSON
+# --------------------------------------------------------------------------
+
+def _bench_test_label(record: dict) -> str:
+    """llama-bench's own name for one test row, e.g. "pp512" or "tg128@d256"."""
+    n_prompt, n_gen = record.get("n_prompt") or 0, record.get("n_gen") or 0
+    if n_prompt and n_gen:
+        label = f"pp{n_prompt}+tg{n_gen}"
+    elif n_gen:
+        label = f"tg{n_gen}"
+    else:
+        label = f"pp{n_prompt}"
+    depth = record.get("n_depth") or 0
+    return f"{label}@d{depth}" if depth else label
+
+
+def _summarize_bench_file(path: Path) -> dict:
+    """Condense one llama-bench JSON array into a row-per-test summary.
+
+    llama-bench repeats the whole environment on every record; the interesting
+    part is the handful of fields that differ per test, plus the sample spread
+    that says whether the machine was quiet while measuring.
+    """
+    records = json.loads(path.read_text())
+    if not isinstance(records, list) or not records:
+        raise ValueError("expected a non-empty JSON array of llama-bench records")
+
+    first = records[0]
+    model_size = first.get("model_size") or 0
+    n_params = first.get("model_n_params") or 0
+
+    tests = []
+    for record in records:
+        samples = record.get("samples_ts") or []
+        tests.append({
+            "label": _bench_test_label(record),
+            "kind": "tg" if (record.get("n_gen") or 0) else "pp",
+            "tokens": (record.get("n_gen") or 0) or (record.get("n_prompt") or 0),
+            "avg_ts": record.get("avg_ts"),
+            "stddev_ts": record.get("stddev_ts"),
+            "avg_ms": (record.get("avg_ns") or 0) / 1e6,
+            "samples": len(samples),
+            "min_ts": min(samples) if samples else None,
+            "max_ts": max(samples) if samples else None,
+            # Coefficient of variation: the one number that says how much to
+            # trust the mean. Above a couple of percent, something else was
+            # using the machine.
+            "cv_pct": (
+                100 * record["stddev_ts"] / record["avg_ts"]
+                if record.get("avg_ts") and record.get("stddev_ts") is not None
+                else None
+            ),
+            "test_time": record.get("test_time"),
+        })
+
+    return {
+        "variant": path.stem.removesuffix("_bench"),
+        "file": path.name,
+        "path": str(path),
+        "modified": path.stat().st_mtime,
+        "model_filename": first.get("model_filename"),
+        "model_type": first.get("model_type"),
+        "model_size_mb": model_size / 1_000_000,
+        "n_params": n_params,
+        # Effective precision actually stored, which is the number a
+        # quantization comparison is really about.
+        "bits_per_weight": (8 * model_size / n_params) if n_params else None,
+        "build_commit": first.get("build_commit"),
+        "build_number": first.get("build_number"),
+        "backends": first.get("backends"),
+        "cpu_info": first.get("cpu_info"),
+        "gpu_info": first.get("gpu_info"),
+        "n_threads": first.get("n_threads"),
+        "n_gpu_layers": first.get("n_gpu_layers"),
+        "n_batch": first.get("n_batch"),
+        "test_time": first.get("test_time"),
+        "tests": tests,
+    }
+
+
+@app.get("/api/benchmarks")
+def api_benchmarks() -> dict:
+    """Summarize every raw llama-bench JSON in results/raw.
+
+    These are the files `benchmark` writes and `run` reads its throughput
+    numbers out of; surfacing them means a measurement can be inspected
+    (sample spread, build, backend) without opening the JSON by hand.
+    """
+    directory = quantix.DEFAULT_RESULTS_DIR
+    if not directory.is_dir():
+        return {"runs": [], "errors": [], "dir": str(directory)}
+
+    runs, errors = [], []
+    for path in sorted(directory.glob("*_bench.json")):
+        try:
+            runs.append(_summarize_bench_file(path))
+        except (ValueError, KeyError, json.JSONDecodeError, OSError) as exc:
+            # One malformed file shouldn't blank the whole table.
+            errors.append({"file": path.name, "error": f"{type(exc).__name__}: {exc}"})
+
+    runs.sort(key=lambda r: _variant_sort_key(r["variant"]))
+    return {"runs": runs, "errors": errors, "dir": str(directory)}
+
+
+@app.get("/api/benchmarks/file")
+def api_benchmark_file(name: str) -> FileResponse:
+    """Serve one raw benchmark JSON, for downloading the unabridged record."""
+    target = _contained(quantix.DEFAULT_RESULTS_DIR / Path(name).name,
+                        quantix.DEFAULT_RESULTS_DIR)
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="Not found.")
+    return FileResponse(target, media_type="application/json", filename=target.name)
+
+
 @app.get("/api/figures")
 def api_figures() -> dict:
     directory = Path("results") / "figures"
@@ -741,6 +902,21 @@ def api_serve_stop() -> dict:
 # --------------------------------------------------------------------------
 # Static frontend (mounted last so /api/* wins)
 # --------------------------------------------------------------------------
+
+@app.middleware("http")
+async def no_store_frontend(request: Request, call_next):
+    """Serve the frontend uncached.
+
+    The UI is edited while the server it is served from keeps running, and a
+    browser holding a stale app.js against a fresh index.html fails in ways
+    that look like application bugs. Nothing here is remote, so there is no
+    caching win to give up.
+    """
+    response = await call_next(request)
+    if not request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
 
 app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static")
 

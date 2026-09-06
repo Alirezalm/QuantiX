@@ -1,14 +1,18 @@
 """Plot the benchmark/quality summary produced by `quantix run`.
 
 Reads results/processed/summary.csv (see quantix.py's SUMMARY_CSV_FIELDS) and
-writes eleven Material 3 styled figures (PNG + PDF) to results/figures/:
+writes the figure set (PNG + PDF) to results/figures/:
 
   1. GGUF model size                      7. MMLU accuracy
   2. Peak unified-memory / RSS usage      8. GSM8K exact match
   3. Prompt-processing throughput         9. MMLU vs. size Pareto frontier
   4. Decode throughput                   10. GSM8K vs. size Pareto frontier
   5. TTFT median + P95                   11. MMLU vs. decode speed Pareto frontier
-  6. End-to-end latency
+  6. End-to-end latency                  12. Trade-off heatmap vs. the F16 baseline
+
+A summary written by a partial run (`quantix run --phases throughput`, say) has
+empty columns for the phases that were skipped; the figures that depend on them
+are skipped rather than drawn empty.
 
 Usage:
     python scripts/plot_results.py [--csv PATH] [--outdir DIR]
@@ -20,14 +24,13 @@ from pathlib import Path
 
 import matplotlib
 matplotlib.use("Agg")
-import matplotlib.patheffects as path_effects
 import matplotlib.pyplot as plt
 import numpy as np
-from matplotlib.colors import LinearSegmentedColormap
+from matplotlib.colors import LinearSegmentedColormap, to_rgb
 from matplotlib.lines import Line2D
-from matplotlib.patches import FancyBboxPatch
+from matplotlib.patches import PathPatch, Rectangle
+from matplotlib.path import Path as MplPath
 from matplotlib.ticker import FuncFormatter
-from matplotlib.transforms import Bbox
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = SCRIPT_DIR.parent
@@ -38,30 +41,51 @@ DEFAULT_OUTDIR = PROJECT_ROOT / "results" / "figures"
 # real types, from least to most aggressive quantization.
 CANONICAL_ORDER = ["F16", "Q8_0", "Q6_K", "Q5_K_M", "Q4_K_M", "Q3_K_M", "Q2_K"]
 
-# Material 3 baseline light scheme; role names are the M3 spec's own.
-PAGE = "#F1ECF5"                  # surfaceContainer
-CARD = "#FFFBFE"                  # surface
-ON_SURFACE = "#1D1B20"
-ON_SURFACE_VARIANT = "#49454F"
-OUTLINE = "#79747E"
-GRID = "#E7E0EC"                  # surfaceContainerHigh, used as the hairline grid
-PRIMARY = "#6750A4"
-PRIMARY_CONTAINER = "#EADDFF"
-ON_PRIMARY_CONTAINER = "#21005D"
+# ---------------------------------------------------------------------------
+# Palette
+# ---------------------------------------------------------------------------
+# Chart chrome and ink. Deliberately neutral: the only saturated colour on a
+# figure is the data itself.
+SURFACE = "#FFFFFF"
+INK = "#0B0B0B"                   # primary text
+INK_SECONDARY = "#52514E"         # axis labels, subtitles
+INK_MUTED = "#898781"             # footnotes, tick text
+GRID = "#E7E5DF"                  # hairline gridlines, solid
+AXIS = "#C3C2BB"                  # baseline / axis rule
 
-# Quantization tiers are ordered (16-bit down to 2-bit), so they take a one-hue
-# ordinal ramp rather than categorical hues: Material 3's primary tonal palette,
-# tones 10 through 70. Validated as an ordinal ramp against the CARD surface -
-# monotone lightness, adjacent dL >= 0.06, light end 2.23:1, 10 deg hue spread.
-VARIANT_RAMP = ["#21005D", "#381E72", "#4F378B", "#6750A4", "#7F67BE", "#9A82DB", "#B69DF8"]
+# One categorical hue per quantization variant, assigned by the variant's own
+# position in CANONICAL_ORDER so a colour always means the same variant - a CSV
+# missing a variant leaves every other variant's colour untouched.
+#
+# Validated as a 7-slot categorical palette on a white surface (OKLab dE x100):
+# lightness band PASS, chroma floor PASS, worst adjacent CVD dE 9.1 (protan),
+# worst adjacent normal-vision dE 19.6. Aqua/yellow/magenta land below 3:1
+# against white, so every mark that wears them is also directly labelled with
+# its variant name - identity is never carried by colour alone here.
+VARIANT_HUES = {
+    "F16":    "#2A78D6",   # blue
+    "Q8_0":   "#EB6834",   # orange
+    "Q6_K":   "#1BAF7A",   # aqua
+    "Q5_K_M": "#EDA100",   # yellow
+    "Q4_K_M": "#E87BA4",   # magenta
+    "Q3_K_M": "#008300",   # green
+    "Q2_K":   "#4A3AA7",   # violet
+}
+FALLBACK_HUE = "#E34948"           # slot 8 (red), for a variant off the ladder
 
-FIG_SIZE = (7.2, 4.8)
-CARD_INSET = 0.13                 # inches of page showing around the card
-BAR_AXES = (0.150, 0.150, 0.790, 0.630)
-BAR_AXES_NARROW = (0.150, 0.150, 0.655, 0.630)   # leaves a right column for deltas
-LINE_AXES = (0.100, 0.150, 0.700, 0.630)
-PARETO_AXES = (0.098, 0.150, 0.870, 0.630)
-BAR_THICKNESS_PT = 15.0
+# Diverging pair for the trade-off heatmap: warm/cool poles either side of a
+# neutral grey, so the midpoint reads as "no change from baseline".
+DIVERGING = ["#184F95", "#2A78D6", "#86B6EF", "#F0EFEC", "#F0A9A9", "#D03B3B", "#8E2020"]
+
+FIG_SIZE = (7.6, 4.8)
+BAR_AXES = (0.135, 0.165, 0.805, 0.605)
+BAR_AXES_NARROW = (0.135, 0.165, 0.660, 0.605)   # leaves a right column for deltas
+LINE_AXES = (0.098, 0.165, 0.700, 0.605)
+PARETO_AXES = (0.098, 0.165, 0.865, 0.605)
+HEATMAP_AXES = (0.150, 0.215, 0.755, 0.560)
+
+BAR_HEIGHT = 0.60                  # in category units; ~22px tall at this figure size
+BAR_ROUNDING_PT = 3.0              # rounded data-end, square at the baseline
 
 # Offsets (in points) a scatter label may take, tried in order until one clears
 # every already-placed label, marker and the frontier line.
@@ -71,85 +95,119 @@ LABEL_OFFSETS = [(0, 13), (0, -15), (14, 0), (-14, 0),
 SOURCE_NOTE = "Source: results/processed/summary.csv"
 
 
-def set_material_style() -> None:
-    """Configure matplotlib rcParams to Material 3 typography and chrome."""
+def set_chart_style() -> None:
+    """Configure matplotlib rcParams: system sans, hairline chrome, no dashes."""
     plt.rcParams.update({
         "font.family": "sans-serif",
-        "font.sans-serif": ["Roboto", "Inter", "Helvetica Neue", "Arial", "DejaVu Sans"],
+        "font.sans-serif": ["Inter", "Helvetica Neue", "Arial", "Roboto", "DejaVu Sans"],
         "font.size": 9,
-        "text.color": ON_SURFACE,
-        "axes.labelcolor": ON_SURFACE_VARIANT,
+        "text.color": INK,
+        "axes.labelcolor": INK_SECONDARY,
         "axes.labelsize": 9,
+        "axes.edgecolor": AXIS,
         "xtick.labelsize": 8.5,
         "ytick.labelsize": 9,
-        "xtick.color": ON_SURFACE_VARIANT,
-        "ytick.color": ON_SURFACE_VARIANT,
+        "xtick.color": INK_MUTED,
+        "ytick.color": INK_SECONDARY,
         "legend.fontsize": 8.5,
         "legend.frameon": False,
-        "legend.labelcolor": ON_SURFACE_VARIANT,
+        "legend.labelcolor": INK_SECONDARY,
         "lines.linewidth": 2.0,
         "lines.solid_capstyle": "round",
+        "grid.color": GRID,
+        "grid.linewidth": 0.9,
+        "grid.linestyle": "-",
         "figure.dpi": 150,
         "savefig.dpi": 300,
-        "savefig.bbox": "standard",
         "pdf.fonttype": 42,
     })
 
 
-def _new_figure(title: str, subtitle: str, axes_rect: tuple):
-    """Build a Material card figure with a title block and one bare axes."""
-    fig = plt.figure(figsize=FIG_SIZE, facecolor=PAGE)
-    width, height = FIG_SIZE
-    card = FancyBboxPatch(
-        (CARD_INSET, CARD_INSET),
-        width - 2 * CARD_INSET,
-        height - 2 * CARD_INSET,
-        boxstyle="round,pad=0,rounding_size=0.17",
-        transform=fig.dpi_scale_trans,
-        facecolor=CARD,
-        edgecolor="none",
-        zorder=0,
-    )
-    card.set_path_effects([
-        path_effects.withSimplePatchShadow(offset=(1.4, -1.8), shadow_rgbFace=ON_SURFACE,
-                                           alpha=0.13, rho=1.0)
-    ])
-    fig.add_artist(card)
+# ---------------------------------------------------------------------------
+# Figure scaffolding
+# ---------------------------------------------------------------------------
 
-    fig.text(0.062, 0.943, title, ha="left", va="top", fontsize=13.5,
-             fontweight="semibold", color=ON_SURFACE)
-    fig.text(0.062, 0.878, subtitle, ha="left", va="top", fontsize=8.8,
-             color=ON_SURFACE_VARIANT)
+def _new_figure(title: str, subtitle: str, axes_rect: tuple):
+    """Build a figure with a title block and one axes carrying standard chrome."""
+    fig = plt.figure(figsize=FIG_SIZE, facecolor=SURFACE)
+    fig.text(0.040, 0.945, title, ha="left", va="top", fontsize=13.5,
+             fontweight="bold", color=INK)
+    fig.text(0.040, 0.878, subtitle, ha="left", va="top", fontsize=8.8,
+             color=INK_SECONDARY)
 
     ax = fig.add_axes(axes_rect)
-    ax.set_facecolor("none")
-    for spine in ax.spines.values():
-        spine.set_visible(False)
+    ax.set_facecolor(SURFACE)
     ax.tick_params(length=0, pad=6)
     ax.set_axisbelow(True)
     return fig, ax
 
 
+def _standard_spines(ax, *, left: bool = True, bottom: bool = True) -> None:
+    """Keep only the axis rules a reader needs; both are hairlines."""
+    for name, keep in (("left", left), ("bottom", bottom), ("top", False), ("right", False)):
+        ax.spines[name].set_visible(keep)
+        if keep:
+            ax.spines[name].set_linewidth(1.0)
+            ax.spines[name].set_color(AXIS)
+
+
 def _save(fig, outdir: Path, stem: str, footnote: str) -> None:
-    fig.text(0.062, 0.055, footnote, ha="left", va="center", fontsize=7.2, color=OUTLINE)
+    fig.text(0.040, 0.048, footnote, ha="left", va="center", fontsize=7.2, color=INK_MUTED)
     for ext in ("png", "pdf"):
         fig.savefig(outdir / f"{stem}.{ext}", facecolor=fig.get_facecolor())
     plt.close(fig)
 
 
-def _data_units_per_point(fig, axes_rect: tuple, ax) -> float:
-    """Horizontal data units spanned by one typographic point on this axes."""
+def _units_per_point(fig, axes_rect: tuple, ax) -> tuple[float, float]:
+    """Data units spanned by one typographic point, on each axis."""
+    width_in, height_in = fig.get_size_inches()
     x0, x1 = ax.get_xlim()
-    axes_width_pt = axes_rect[2] * fig.get_size_inches()[0] * 72.0
-    return (x1 - x0) / axes_width_pt
+    y0, y1 = ax.get_ylim()
+    x_units = (x1 - x0) / (axes_rect[2] * width_in * 72.0)
+    y_units = abs(y1 - y0) / (axes_rect[3] * height_in * 72.0)
+    return x_units, y_units
 
 
-def _halo(width: float = 2.8) -> list:
-    """A surface-colored stroke that keeps a label readable over marks and rules."""
-    return [path_effects.withStroke(linewidth=width, foreground=CARD)]
+def _rounded_bar(ax, y: float, value: float, height: float, color: str,
+                 rx: float, ry: float) -> None:
+    """A horizontal bar: square where it meets the baseline, rounded at the tip.
+
+    Drawn as an explicit path rather than a round-capped line so the mark starts
+    exactly at zero - a round cap would push ink to the wrong side of the axis.
+    """
+    top, bottom = y + height / 2.0, y - height / 2.0
+    rx = min(rx, abs(value) / 2.0) if value else 0.0
+    ry = min(ry, height / 2.0)
+    tip = value
+
+    if rx <= 0 or ry <= 0:
+        ax.add_patch(Rectangle((0, bottom), value, height, facecolor=color,
+                               edgecolor="none", zorder=3))
+        return
+
+    vertices = [
+        (0, bottom),
+        (tip - rx, bottom),
+        (tip, bottom), (tip, bottom + ry),     # quadratic corner
+        (tip, top - ry),
+        (tip, top), (tip - rx, top),           # quadratic corner
+        (0, top),
+        (0, bottom),
+    ]
+    codes = [
+        MplPath.MOVETO,
+        MplPath.LINETO,
+        MplPath.CURVE3, MplPath.CURVE3,
+        MplPath.LINETO,
+        MplPath.CURVE3, MplPath.CURVE3,
+        MplPath.LINETO,
+        MplPath.CLOSEPOLY,
+    ]
+    ax.add_patch(PathPatch(MplPath(vertices, codes), facecolor=color,
+                           edgecolor="none", zorder=3))
 
 
-def _overlap_area(a: Bbox, b: Bbox) -> float:
+def _overlap_area(a, b) -> float:
     dx = min(a.x1, b.x1) - max(a.x0, b.x0)
     dy = min(a.y1, b.y1) - max(a.y0, b.y0)
     return dx * dy if dx > 0 and dy > 0 else 0.0
@@ -161,7 +219,7 @@ def _apply_offset(text, dx: float, dy: float) -> None:
     text.set_va("center" if dy == 0 else ("bottom" if dy > 0 else "top"))
 
 
-def _place_point_labels(fig, ax, xs, ys, labels, obstacles: list) -> None:
+def _place_point_labels(fig, ax, xs, ys, labels) -> None:
     """Label each point at the first offset that clears everything placed so far.
 
     Points on a tight frontier collide if every label takes the same fixed
@@ -171,12 +229,12 @@ def _place_point_labels(fig, ax, xs, ys, labels, obstacles: list) -> None:
     fig.canvas.draw()
     renderer = fig.canvas.get_renderer()
     axes_box = ax.get_window_extent(renderer)
-    placed = list(obstacles)
+    placed = []
 
     for x, y, label in zip(xs, ys, labels):
-        text = ax.annotate(label, (x, y), textcoords="offset points", fontsize=8.2,
-                           color=ON_SURFACE_VARIANT, zorder=6)
-        text.set_path_effects(_halo())
+        text = ax.annotate(label, (x, y), xytext=LABEL_OFFSETS[0],
+                           textcoords="offset points", fontsize=8.2,
+                           color=INK_SECONDARY, zorder=6)
         best = None
         for dx, dy in LABEL_OFFSETS:
             _apply_offset(text, dx, dy)
@@ -194,14 +252,25 @@ def _place_point_labels(fig, ax, xs, ys, labels, obstacles: list) -> None:
         placed.append(best[2])
 
 
+# ---------------------------------------------------------------------------
+# Data
+# ---------------------------------------------------------------------------
+
 def _load_summary(csv_path: Path) -> list[dict]:
-    """Load summary.csv, coercing every field but `variant` to float."""
+    """Load summary.csv, coercing every field but `variant` to float or None."""
     with open(csv_path, newline="") as f:
         rows = list(csv.DictReader(f))
     for row in rows:
         for key, value in row.items():
-            if key != "variant":
-                row[key] = float(value) if value not in (None, "") else None
+            if key == "variant":
+                continue
+            try:
+                number = float(value) if value not in (None, "") else None
+            except ValueError:
+                number = None
+            # A skipped phase leaves the cell empty; an undefined ratio can be
+            # written as nan. Both mean "no measurement", so normalize to None.
+            row[key] = None if number is None or np.isnan(number) else number
     return rows
 
 
@@ -213,20 +282,27 @@ def _ordered_rows(rows: list[dict]) -> list[dict]:
     return [by_variant[v] for v in order]
 
 
-def _variant_colors(variants: list[str]) -> dict[str, tuple]:
-    """Map each variant onto the ordinal ramp, densest precision darkest.
+def _variant_colors(variants: list[str]) -> dict[str, str]:
+    """Map each variant onto its own fixed hue.
 
-    One consistent color per variant across all eleven figures lets a reader
-    track a quantization level from one plot to the next.
+    Keyed by variant name rather than by row order, so hiding or adding a
+    variant never repaints the others: F16 is blue in every figure, always.
     """
-    ramp = LinearSegmentedColormap.from_list("m3_tonal", VARIANT_RAMP)
-    steps = np.linspace(0, 1, len(variants)) if len(variants) > 1 else [0.0]
-    return {v: ramp(step) for v, step in zip(variants, steps)}
+    return {v: VARIANT_HUES.get(v, FALLBACK_HUE) for v in variants}
 
 
 def _baseline_row(rows: list[dict]) -> dict:
     return next((row for row in rows if row["variant"] == "F16"), rows[0])
 
+
+def _with(rows: list[dict], *keys: str) -> list[dict]:
+    """The rows that carry a measurement for every one of `keys`."""
+    return [row for row in rows if all(row.get(key) is not None for key in keys)]
+
+
+# ---------------------------------------------------------------------------
+# Panels
+# ---------------------------------------------------------------------------
 
 def _bar_panel(
     rows: list[dict],
@@ -245,7 +321,7 @@ def _bar_panel(
     baseline: float | None = None,
     baseline_label: str = "",
 ) -> None:
-    """Horizontal bars with rounded data-ends, tip values and an optional baseline."""
+    """Horizontal bars, one per variant, with tip values and an optional baseline."""
     variants = [row["variant"] for row in rows]
     values = [row[key] * scale for row in rows]
 
@@ -253,33 +329,30 @@ def _bar_panel(
     # tight to the data instead of being padded out to make room for them.
     axes_rect = BAR_AXES_NARROW if deltas else BAR_AXES
     fig, ax = _new_figure(title, subtitle, axes_rect)
-    ax.set_xlim(0, max(values) * 1.20)
-    ax.set_ylim(len(values) - 0.45, -1.25 if baseline is not None else -0.65)
+    ax.set_xlim(0, max(values) * 1.18)
+    ax.set_ylim(len(values) - 0.5, -1.15 if baseline is not None else -0.5)
 
-    unit = _data_units_per_point(fig, axes_rect, ax)
-    cap = (BAR_THICKNESS_PT / 2.0) * unit
+    x_unit, y_unit = _units_per_point(fig, axes_rect, ax)
     for i, (value, variant) in enumerate(zip(values, variants)):
-        ax.plot([0.0, max(value - cap, 0.0)], [i, i], color=colors[variant],
-                lw=BAR_THICKNESS_PT, solid_capstyle="round", zorder=3)
-        ax.text(value + 9 * unit, i, fmt(value), va="center", ha="left", zorder=5,
-                fontsize=9, fontweight="bold", color=ON_SURFACE, path_effects=_halo())
+        _rounded_bar(ax, i, value, BAR_HEIGHT, colors[variant],
+                     BAR_ROUNDING_PT * x_unit, BAR_ROUNDING_PT * y_unit)
+        ax.text(value + 7 * x_unit, i, fmt(value), va="center", ha="left", zorder=5,
+                fontsize=9, fontweight="bold", color=INK)
     if deltas:
         for i, delta in enumerate(deltas):
             ax.text(1.035, i, delta, transform=ax.get_yaxis_transform(), va="center",
-                    ha="left", fontsize=8.2, color=ON_SURFACE_VARIANT)
+                    ha="left", fontsize=8.2, color=INK_SECONDARY)
 
     if baseline is not None:
-        ax.axvline(baseline, color=PRIMARY, lw=1.2, ls=(0, (4, 3)), zorder=2)
-        ax.text(baseline, -0.92, baseline_label, ha="center", va="center", fontsize=7.6,
-                color=ON_PRIMARY_CONTAINER,
-                bbox=dict(boxstyle="round,pad=0.45", facecolor=PRIMARY_CONTAINER,
-                          edgecolor="none"))
+        ax.axvline(baseline, color=INK_MUTED, lw=1.0, zorder=4)
+        ax.text(baseline, -0.85, baseline_label, ha="center", va="center", fontsize=7.6,
+                color=INK_SECONDARY)
 
     ax.set_yticks(range(len(variants)), variants)
     ax.set_xlabel(xlabel)
     ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:,.0f}"))
-    ax.grid(True, axis="x", color=GRID, lw=0.9)
-    ax.axvline(0, color=GRID, lw=1.2, zorder=2)
+    ax.grid(True, axis="x")
+    _standard_spines(ax, left=True, bottom=True)
     _save(fig, outdir, stem, footnote)
 
 
@@ -317,33 +390,35 @@ def _pareto_panel(
     maximize_x: bool,
     maximize_y: bool,
 ) -> None:
-    """Scatter of a quality/cost trade-off with its Pareto frontier drawn in."""
+    """Scatter of a quality/cost trade-off with its Pareto frontier drawn in.
+
+    Every point is annotated with its variant name, so the seven hues are a
+    secondary channel here rather than the only way to tell points apart.
+    """
     variants = [row["variant"] for row in rows]
     xs = [row[xkey] for row in rows]
     ys = [row[ykey] * 100 for row in rows]
 
     fig, ax = _new_figure(title, subtitle, PARETO_AXES)
-    x_pad = (max(xs) - min(xs)) * 0.14
-    y_pad = (max(ys) - min(ys)) * 0.16
+    x_pad = (max(xs) - min(xs) or max(xs) or 1.0) * 0.14
+    y_pad = (max(ys) - min(ys) or max(ys) or 1.0) * 0.18
     ax.set_xlim(min(xs) - x_pad, max(xs) + x_pad * 1.5)
     ax.set_ylim(min(ys) - y_pad, max(ys) + y_pad)
 
     frontier = set(_pareto_frontier_indices(xs, ys, maximize_x, maximize_y))
     frontier_points = sorted(((xs[i], ys[i]) for i in frontier), key=lambda p: p[0])
-    ax.plot(*zip(*frontier_points), color=OUTLINE, lw=1.5, alpha=0.5, zorder=2)
+    ax.plot(*zip(*frontier_points), color=AXIS, lw=1.5, zorder=2)
 
     for i, (x, y, variant) in enumerate(zip(xs, ys, variants)):
         if i in frontier:
-            ax.plot(x, y, "o", ms=11, color=colors[variant], mec=CARD, mew=2, zorder=4)
+            ax.plot(x, y, "o", ms=11, color=colors[variant], mec=SURFACE, mew=2, zorder=4)
         else:
-            ax.plot(x, y, "o", ms=9, color=CARD, mec=colors[variant], mew=2.2, zorder=4)
-        ax.annotate(variant, (x, y), textcoords="offset points", xytext=(0, 12),
-                    ha="center", fontsize=8.2, color=ON_SURFACE_VARIANT, zorder=5)
+            ax.plot(x, y, "o", ms=9, color=SURFACE, mec=colors[variant], mew=2.2, zorder=4)
 
     handles = [
-        Line2D([], [], marker="o", ls="", ms=9, color=OUTLINE, mec=CARD, mew=2,
+        Line2D([], [], marker="o", ls="", ms=9, color=INK_MUTED, mec=SURFACE, mew=2,
                label="Pareto-optimal"),
-        Line2D([], [], marker="o", ls="", ms=8, color=CARD, mec=OUTLINE, mew=2.2,
+        Line2D([], [], marker="o", ls="", ms=8, color=SURFACE, mec=INK_MUTED, mew=2.2,
                label="Dominated"),
     ]
     ax.legend(handles=handles, loc="lower right", handletextpad=0.4, borderpad=0.2)
@@ -351,32 +426,50 @@ def _pareto_panel(
     ax.set_xlabel(xlabel)
     ax.set_ylabel(ylabel)
     ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:,.0f}"))
-    ax.grid(True, color=GRID, lw=0.9)
+    ax.grid(True)
+    _standard_spines(ax)
+    _place_point_labels(fig, ax, xs, ys, variants)
     _save(fig, outdir, stem, footnote)
 
 
+# ---------------------------------------------------------------------------
+# Figures
+# ---------------------------------------------------------------------------
+
 def fig01_model_size(rows, colors, outdir):
-    _bar_panel(rows, colors, key="size_mb",
+    data = _with(rows, "size_mb")
+    if not data:
+        return None
+    deltas = ([f"{row['compression_ratio']:.2f}x smaller" for row in data]
+              if all(row.get("compression_ratio") for row in data) else None)
+    _bar_panel(data, colors, key="size_mb",
                title="GGUF model size",
                subtitle="On-disk size of each quantized model · lower is better",
                xlabel="Model size (MB)", fmt=lambda v: f"{v:,.0f} MB",
-               outdir=outdir, stem="fig01_model_size",
-               deltas=[f"{row['compression_ratio']:.2f}x smaller" for row in rows],
+               outdir=outdir, stem="fig01_model_size", deltas=deltas,
                footnote=f"{SOURCE_NOTE} · compression ratio is relative to F16")
+    return "fig01_model_size"
 
 
 def fig02_peak_memory(rows, colors, outdir):
-    _bar_panel(rows, colors, key="peak_rss_mb",
+    data = _with(rows, "peak_rss_mb")
+    if not data:
+        return None
+    _bar_panel(data, colors, key="peak_rss_mb",
                title="Peak memory usage",
                subtitle="Peak resident set size of llama-server while serving · lower is better",
                xlabel="Peak RSS (MB)", fmt=lambda v: f"{v:,.0f} MB",
                outdir=outdir, stem="fig02_peak_memory",
                footnote=f"{SOURCE_NOTE} · sampled at 10 Hz across the latency run")
+    return "fig02_peak_memory"
 
 
 def fig03_prompt_throughput(rows, colors, outdir):
     prompt_sizes = [128, 512, 2048]
     keys = ["pp128_tps", "pp512_tps", "pp2048_tps"]
+    data = _with(rows, *keys)
+    if not data:
+        return None
 
     fig, ax = _new_figure(
         "Prompt-processing throughput",
@@ -384,9 +477,9 @@ def fig03_prompt_throughput(rows, colors, outdir):
         LINE_AXES,
     )
     series = []
-    for row in rows:
+    for row in data:
         values = [row[key] for key in keys]
-        line, = ax.plot(prompt_sizes, values, marker="o", ms=7, mec=CARD, mew=2,
+        line, = ax.plot(prompt_sizes, values, marker="o", ms=8, mec=SURFACE, mew=2,
                         color=colors[row["variant"]], label=row["variant"], zorder=3)
         series.append((values[-1], line))
 
@@ -399,122 +492,253 @@ def fig03_prompt_throughput(rows, colors, outdir):
     ax.set_xticks(prompt_sizes, [f"{s:,}" for s in prompt_sizes])
     ax.set_xlabel("Prompt length (tokens)")
     ax.set_ylabel("Throughput (tokens/s)")
-    ax.grid(True, color=GRID, lw=0.9)
+    ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:,.0f}"))
+    ax.grid(True)
+    _standard_spines(ax)
     _save(fig, outdir, "fig03_prompt_throughput",
-          f"{SOURCE_NOTE} · llama-bench, {len(rows)} variants, 10 repetitions per point")
+          f"{SOURCE_NOTE} · llama-bench, {len(data)} variants, 10 repetitions per point")
+    return "fig03_prompt_throughput"
 
 
 def fig04_decode_throughput(rows, colors, outdir):
-    _bar_panel(rows, colors, key="tg128_tps",
+    data = _with(rows, "tg128_tps")
+    if not data:
+        return None
+    baseline = _baseline_row(data)["tg128_tps"]
+    deltas = [f"{row['tg128_tps'] / baseline:.2f}x faster" if row["variant"] != "F16"
+              else "baseline" for row in data]
+    _bar_panel(data, colors, key="tg128_tps",
                title="Decode throughput",
                subtitle="Token generation speed at 128 output tokens · higher is better",
                xlabel="Throughput (tokens/s)", fmt=lambda v: f"{v:,.1f} tok/s",
-               outdir=outdir, stem="fig04_decode_throughput",
+               outdir=outdir, stem="fig04_decode_throughput", deltas=deltas,
                footnote=f"{SOURCE_NOTE} · llama-bench -n 128")
+    return "fig04_decode_throughput"
 
 
 def fig05_ttft(rows, colors, outdir):
-    variants = [row["variant"] for row in rows]
-    medians = [row["ttft_median_ms"] for row in rows]
-    p95s = [row["ttft_p95_ms"] for row in rows]
+    data = _with(rows, "ttft_median_ms", "ttft_p95_ms")
+    if not data:
+        return None
+    variants = [row["variant"] for row in data]
+    medians = [row["ttft_median_ms"] for row in data]
+    p95s = [row["ttft_p95_ms"] for row in data]
 
     fig, ax = _new_figure(
         "Time to first token",
         "Median to P95 spread per variant · lower and tighter is better",
         BAR_AXES,
     )
-    ax.set_xlim(0, max(p95s) * 1.30)
-    ax.set_ylim(len(variants) - 0.45, -0.75)
-    unit = _data_units_per_point(fig, BAR_AXES, ax)
+    ax.set_xlim(0, max(p95s) * 1.24)
+    ax.set_ylim(len(variants) - 0.5, -0.6)
+    x_unit, _ = _units_per_point(fig, BAR_AXES, ax)
 
     for i, (variant, median, p95) in enumerate(zip(variants, medians, p95s)):
         color = colors[variant]
-        ax.plot([median, p95], [i, i], color=color, lw=5, alpha=0.35,
+        ax.plot([median, p95], [i, i], color=color, lw=4, alpha=0.35,
                 solid_capstyle="round", zorder=2)
-        ax.plot(median, i, "o", ms=10, color=color, mec=CARD, mew=2, zorder=4)
-        ax.plot(p95, i, "o", ms=10, color=CARD, mec=color, mew=2.4, zorder=4)
-        ax.text(median - 10 * unit, i, f"{median:,.0f}", va="center", ha="right",
-                fontsize=8.2, color=ON_SURFACE_VARIANT)
-        ax.text(p95 + 10 * unit, i, f"{p95:,.0f} ms", va="center", ha="left",
-                fontsize=9, fontweight="semibold", color=ON_SURFACE)
+        ax.plot(median, i, "o", ms=10, color=color, mec=SURFACE, mew=2, zorder=4)
+        ax.plot(p95, i, "o", ms=10, color=SURFACE, mec=color, mew=2.4, zorder=4)
+        ax.text(median - 9 * x_unit, i, f"{median:,.0f}", va="center", ha="right",
+                fontsize=8.2, color=INK_SECONDARY)
+        ax.text(p95 + 9 * x_unit, i, f"{p95:,.0f} ms", va="center", ha="left",
+                fontsize=9, fontweight="bold", color=INK)
 
     handles = [
-        Line2D([], [], marker="o", ls="", ms=9, color=OUTLINE, mec=CARD, mew=2, label="Median"),
-        Line2D([], [], marker="o", ls="", ms=9, color=CARD, mec=OUTLINE, mew=2.4, label="P95"),
+        Line2D([], [], marker="o", ls="", ms=9, color=INK_MUTED, mec=SURFACE, mew=2,
+               label="Median"),
+        Line2D([], [], marker="o", ls="", ms=9, color=SURFACE, mec=INK_MUTED, mew=2.4,
+               label="P95"),
     ]
     ax.legend(handles=handles, loc="lower right", handletextpad=0.4, borderpad=0.2)
 
     ax.set_yticks(range(len(variants)), variants)
     ax.set_xlabel("Time to first token (ms)")
     ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:,.0f}"))
-    ax.grid(True, axis="x", color=GRID, lw=0.9)
+    ax.grid(True, axis="x")
+    _standard_spines(ax)
     _save(fig, outdir, "fig05_ttft_latency",
           f"{SOURCE_NOTE} · streaming /completion, 128 output tokens")
+    return "fig05_ttft_latency"
 
 
 def fig06_e2e_latency(rows, colors, outdir):
-    _bar_panel(rows, colors, key="e2e_median_ms",
+    data = _with(rows, "e2e_median_ms")
+    if not data:
+        return None
+    _bar_panel(data, colors, key="e2e_median_ms",
                title="End-to-end latency",
                subtitle="Median wall-clock time for a full 128-token completion · lower is better",
                xlabel="End-to-end latency (ms)", fmt=lambda v: f"{v:,.0f} ms",
                outdir=outdir, stem="fig06_e2e_latency",
                footnote=f"{SOURCE_NOTE} · median over the latency run")
+    return "fig06_e2e_latency"
 
 
 def fig07_mmlu_accuracy(rows, colors, outdir):
-    baseline = _baseline_row(rows)["mmlu_acc"] * 100
+    data = _with(rows, "mmlu_acc")
+    if not data:
+        return None
+    baseline = _baseline_row(data)["mmlu_acc"] * 100
     deltas = [f"{(row['mmlu_acc'] * 100) - baseline:+.1f} pts" if row["variant"] != "F16"
-              else "baseline" for row in rows]
-    _bar_panel(rows, colors, key="mmlu_acc", scale=100,
+              else "baseline" for row in data]
+    _bar_panel(data, colors, key="mmlu_acc", scale=100,
                title="MMLU accuracy",
                subtitle="Generative MMLU across all 57 subjects · higher is better",
                xlabel="Accuracy (%)", fmt=lambda v: f"{v:.1f}%",
                outdir=outdir, stem="fig07_mmlu_accuracy", deltas=deltas,
                baseline=baseline, baseline_label=f"F16 baseline · {baseline:.1f}%",
                footnote=f"{SOURCE_NOTE} · lm-evaluation-harness mmlu_generative, exact match")
+    return "fig07_mmlu_accuracy"
 
 
 def fig08_gsm8k_exact_match(rows, colors, outdir):
-    baseline = _baseline_row(rows)["gsm8k_em"] * 100
+    data = _with(rows, "gsm8k_em")
+    if not data or max(row["gsm8k_em"] for row in data) == 0:
+        return None
+    baseline = _baseline_row(data)["gsm8k_em"] * 100
     deltas = [f"{(row['gsm8k_em'] * 100) - baseline:+.1f} pts" if row["variant"] != "F16"
-              else "baseline" for row in rows]
-    _bar_panel(rows, colors, key="gsm8k_em", scale=100,
+              else "baseline" for row in data]
+    _bar_panel(data, colors, key="gsm8k_em", scale=100,
                title="GSM8K exact match",
                subtitle="5-shot grade-school math, flexible-extract scoring · higher is better",
                xlabel="Exact match (%)", fmt=lambda v: f"{v:.1f}%",
                outdir=outdir, stem="fig08_gsm8k_exact_match", deltas=deltas,
                baseline=baseline, baseline_label=f"F16 baseline · {baseline:.1f}%",
                footnote=f"{SOURCE_NOTE} · lm-evaluation-harness gsm8k")
+    return "fig08_gsm8k_exact_match"
 
 
 def fig09_pareto_mmlu_vs_size(rows, colors, outdir):
-    _pareto_panel(rows, colors, xkey="size_mb", ykey="mmlu_acc",
+    data = _with(rows, "size_mb", "mmlu_acc")
+    if len(data) < 2:
+        return None
+    _pareto_panel(data, colors, xkey="size_mb", ykey="mmlu_acc",
                   xlabel="Model size (MB)", ylabel="MMLU accuracy (%)",
                   title="MMLU accuracy vs. model size",
                   subtitle="Quality per megabyte · up and to the left is better",
                   outdir=outdir, stem="fig09_pareto_mmlu_vs_size",
                   maximize_x=False, maximize_y=True,
                   footnote=f"{SOURCE_NOTE} · frontier joins the non-dominated variants")
+    return "fig09_pareto_mmlu_vs_size"
 
 
 def fig10_pareto_gsm8k_vs_size(rows, colors, outdir):
-    _pareto_panel(rows, colors, xkey="size_mb", ykey="gsm8k_em",
+    data = _with(rows, "size_mb", "gsm8k_em")
+    if len(data) < 2 or max(row["gsm8k_em"] for row in data) == 0:
+        return None
+    _pareto_panel(data, colors, xkey="size_mb", ykey="gsm8k_em",
                   xlabel="Model size (MB)", ylabel="GSM8K exact match (%)",
                   title="GSM8K exact match vs. model size",
                   subtitle="Reasoning quality per megabyte · up and to the left is better",
                   outdir=outdir, stem="fig10_pareto_gsm8k_vs_size",
                   maximize_x=False, maximize_y=True,
                   footnote=f"{SOURCE_NOTE} · frontier joins the non-dominated variants")
+    return "fig10_pareto_gsm8k_vs_size"
 
 
 def fig11_pareto_mmlu_vs_decode(rows, colors, outdir):
-    _pareto_panel(rows, colors, xkey="tg128_tps", ykey="mmlu_acc",
+    data = _with(rows, "tg128_tps", "mmlu_acc")
+    if len(data) < 2:
+        return None
+    _pareto_panel(data, colors, xkey="tg128_tps", ykey="mmlu_acc",
                   xlabel="Decode throughput (tokens/s)", ylabel="MMLU accuracy (%)",
                   title="MMLU accuracy vs. decode speed",
                   subtitle="Quality per token per second · up and to the right is better",
                   outdir=outdir, stem="fig11_pareto_mmlu_vs_decode_speed",
                   maximize_x=True, maximize_y=True,
                   footnote=f"{SOURCE_NOTE} · frontier joins the non-dominated variants")
+    return "fig11_pareto_mmlu_vs_decode_speed"
+
+
+# (column, label, higher_is_better) for the trade-off heatmap, cost first.
+HEATMAP_METRICS = [
+    ("size_mb", "Size", False),
+    ("peak_rss_mb", "Peak RSS", False),
+    ("ttft_median_ms", "TTFT p50", False),
+    ("e2e_median_ms", "E2E p50", False),
+    ("pp512_tps", "Prefill", True),
+    ("tg128_tps", "Decode", True),
+    ("mmlu_acc", "MMLU", True),
+    ("gsm8k_em", "GSM8K", True),
+]
+
+
+def fig12_tradeoff_heatmap(rows, colors, outdir):
+    """Every metric at once, as percent change from F16, signed so blue = better.
+
+    The eleven other figures each answer one question; this one is the overview
+    a reader wants first - which variant gives up the least for what it saves.
+    """
+    baseline = _baseline_row(rows)
+    data = [row for row in rows if row["variant"] != baseline["variant"]]
+    metrics = [
+        (key, label, higher_better)
+        for key, label, higher_better in HEATMAP_METRICS
+        if baseline.get(key) and any(row.get(key) is not None for row in data)
+    ]
+    if not data or not metrics:
+        return None
+
+    # Percent change from the baseline, flipped where lower is better, so a
+    # positive number always means "this variant did better here".
+    matrix = np.full((len(data), len(metrics)), np.nan)
+    for i, row in enumerate(data):
+        for j, (key, _label, higher_better) in enumerate(metrics):
+            if row.get(key) is None:
+                continue
+            change = (row[key] - baseline[key]) / baseline[key] * 100.0
+            matrix[i, j] = change if higher_better else -change
+
+    # One outlier (decode speed more than doubles) would flatten every other
+    # cell to near-white on a full-range scale, so the ramp saturates at the
+    # 80th percentile instead. Nothing is hidden: each cell prints its number.
+    magnitudes = np.abs(matrix[~np.isnan(matrix)])
+    limit = float(np.percentile(magnitudes, 80)) if magnitudes.size else 1.0
+    limit = max(limit, 5.0)
+    ramp = LinearSegmentedColormap.from_list("quantix_div", list(reversed(DIVERGING)))
+    ramp.set_bad(SURFACE)
+
+    fig, ax = _new_figure(
+        "Trade-off vs. the F16 baseline",
+        "Percent change per metric, signed so positive always means better",
+        HEATMAP_AXES,
+    )
+    image = ax.imshow(matrix, cmap=ramp, vmin=-limit, vmax=limit, aspect="auto")
+
+    for i in range(len(data)):
+        for j in range(len(metrics)):
+            if np.isnan(matrix[i, j]):
+                continue
+            # Ink inside a filled cell is chosen by the fill's luminance, the one
+            # place text is allowed to sit on a data colour.
+            position = np.clip((matrix[i, j] + limit) / (2 * limit), 0.0, 1.0)
+            red, green, blue = to_rgb(ramp(position))
+            luminance = 0.299 * red + 0.587 * green + 0.114 * blue
+            ax.text(j, i, f"{matrix[i, j]:+.0f}%", ha="center", va="center", fontsize=8.4,
+                    color=INK if luminance > 0.55 else SURFACE)
+
+    ax.set_xticks(range(len(metrics)), [label for _key, label, _hb in metrics])
+    ax.set_yticks(range(len(data)), [row["variant"] for row in data])
+    ax.set_xticks(np.arange(len(metrics) + 1) - 0.5, minor=True)
+    ax.set_yticks(np.arange(len(data) + 1) - 0.5, minor=True)
+    # A 2px surface gap does the separating between cells; no cell borders.
+    ax.grid(which="minor", color=SURFACE, linewidth=2.4)
+    ax.grid(which="major", visible=False)
+    ax.tick_params(which="minor", length=0)
+    _standard_spines(ax, left=False, bottom=False)
+
+    bar = fig.colorbar(image, ax=ax, fraction=0.032, pad=0.025, extend="both")
+    bar.outline.set_visible(False)
+    bar.ax.tick_params(length=0, labelsize=8, colors=INK_MUTED)
+    bar.ax.set_title("better", fontsize=7.6, color=INK_SECONDARY, pad=6)
+    bar.ax.set_xlabel("worse", fontsize=7.6, color=INK_SECONDARY, labelpad=6)
+    bar.ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:+.0f}%"))
+
+    _save(fig, outdir, "fig12_tradeoff_heatmap",
+          f"{SOURCE_NOTE} · baseline {baseline['variant']} · colour saturates beyond "
+          f"±{limit:.0f}%; every cell prints its own value")
+    return "fig12_tradeoff_heatmap"
 
 
 FIGURES = [
@@ -529,6 +753,7 @@ FIGURES = [
     fig09_pareto_mmlu_vs_size,
     fig10_pareto_gsm8k_vs_size,
     fig11_pareto_mmlu_vs_decode,
+    fig12_tradeoff_heatmap,
 ]
 
 
@@ -552,11 +777,12 @@ def main():
     print(f"Loaded {len(rows)} model variant(s) from {args.csv}: {', '.join(variants)}")
 
     args.outdir.mkdir(parents=True, exist_ok=True)
-    set_material_style()
-    for make_figure in FIGURES:
-        make_figure(rows, colors, args.outdir)
+    set_chart_style()
+    drawn = [stem for stem in (make(rows, colors, args.outdir) for make in FIGURES) if stem]
+    skipped = len(FIGURES) - len(drawn)
 
-    print(f"Saved {len(FIGURES)} figures (PNG + PDF) to {args.outdir}")
+    note = f" ({skipped} skipped for want of data)" if skipped else ""
+    print(f"Saved {len(drawn)} figures (PNG + PDF) to {args.outdir}{note}")
 
 
 if __name__ == "__main__":
