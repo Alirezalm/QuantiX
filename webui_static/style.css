@@ -33,6 +33,10 @@
 
 * { box-sizing: border-box; }
 
+/* Class rules like .zoom-controls{display:flex} otherwise beat the UA's
+ * [hidden] rule, leaving JS-hidden elements visible. */
+[hidden] { display: none !important; }
+
 body {
   margin: 0;
   padding: 0 0 190px;         /* room for the progress dock */
@@ -521,7 +525,7 @@ table.data tr.baseline td { background: #FAF6FF; }
 }
 
 /* A base model is the only actionable source, so it gets the emphasis. */
-.item.is-base { border-color: var(--primary); background: linear-gradient(90deg, #FBF7FF, var(--card) 40%); }
+.item.is-base { border-color: var(--primary); background: #FBF7FF; }
 .item.is-derived { opacity: .92; }
 
 .tag.base { background: var(--primary); color: var(--on-primary); }

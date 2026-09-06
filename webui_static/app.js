@@ -85,6 +85,12 @@ function ago(epochSeconds) {
   });
 }
 
+/** "a", "a and b", "a, b and c" — for naming a set of things in a sentence. */
+function listPhrase(items) {
+  if (items.length < 3) return items.join(" and ");
+  return `${items.slice(0, -1).join(", ")} and ${items[items.length - 1]}`;
+}
+
 /** Sort variants F16 first, then the precision ladder, unknowns last. */
 function orderVariants(variants) {
   const ladder = ["F16", ...(STATUS?.defaults.quant_types || [])];
@@ -101,6 +107,13 @@ function orderVariants(variants) {
  * Everything user-visible here is built from text nodes rather than HTML
  * strings: variant names, CSV headers and llama.cpp build strings all come
  * from files on disk and are treated as untrusted text. */
+
+/** replaceChildren, but conditional `null` children are dropped rather than
+ *  stringified into a literal "null" text node. */
+function setChildren(node, ...children) {
+  node.replaceChildren(...children.flat().filter(
+    (child) => child !== null && child !== undefined && child !== false));
+}
 
 function h(tag, props = {}, ...children) {
   const node = document.createElement(tag);
@@ -418,7 +431,8 @@ function renderResults() {
     `${SUMMARY.rows.length} variant(s) from ${SUMMARY.name}. ` +
     "F16 is the baseline for every ratio and retention figure." +
     (missing.length
-      ? ` This run skipped ${missing.map((p) => STATUS.defaults.phase_metrics[p].label.toLowerCase()).join(" and ")}.`
+      ? ` This run skipped ${listPhrase(
+          missing.map((p) => STATUS.defaults.phase_metrics[p].label.toLowerCase()))}.`
       : "");
 }
 
@@ -793,7 +807,7 @@ async function loadBenchmarks() {
   const unique = (key) => [...new Set(data.runs.map((r) => r[key]).filter(Boolean))];
   const machines = unique("gpu_info");
   const builds = unique("build_commit");
-  envHost.replaceChildren(
+  setChildren(envHost,
     h("span", { class: "chip", text: machines.join(", ") || "unknown device" }),
     h("span", { class: "chip", text: `${unique("backends").join(", ")} backend` }),
     h("span", { class: "chip", text: `llama.cpp ${builds.join(", ")}` }),
@@ -919,7 +933,11 @@ function openChartViewer(def) {
   const mount = h("div", { class: "chart-mount viewer-chart" });
   stage.replaceChildren(mount);
   // Fill the stage: the spec's card height is a card decision, not the chart's.
-  const spec = Object.assign(chartSpec(def, rows), { height: stage.clientHeight - 24 });
+  // The 80px is the stage's own padding plus the surface card's, so the x-axis
+  // band lands inside the viewport instead of under it.
+  const spec = Object.assign(chartSpec(def, rows), {
+    height: Math.max(260, stage.clientHeight - 80),
+  });
   const chart = QX[def.kind || "bars"](mount, spec);
   VIEWER = { close: () => chart.destroy() };
 }
@@ -1029,7 +1047,7 @@ async function loadServe() {
   const host = $("#serve-status");
   if (state.running) {
     const info = state.info;
-    host.replaceChildren(h("div", { class: "serve-live" },
+    setChildren(host, h("div", { class: "serve-live" },
       h("strong", { text: info.variant }), " serving at ",
       h("a", { href: info.url, target: "_blank", rel: "noreferrer", text: info.url }),
       " ", h("span", { class: "mono", text: `pid ${info.pid}` })));
