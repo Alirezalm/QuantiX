@@ -27,11 +27,15 @@ DEFAULT_RESULTS_DIR = Path("results/raw")
 # Default root for the summary CSV produced by `run`.
 DEFAULT_PROCESSED_DIR = Path("results/processed")
 
-# llama.cpp is vendored (cloned) at the project root; see README for setup.
-CONVERT_SCRIPT = Path("llama.cpp/convert_hf_to_gguf.py")
-QUANTIZE_BIN = Path("llama.cpp/build/bin/llama-quantize")
-BENCH_BIN = Path("llama.cpp/build/bin/llama-bench")
-SERVER_BIN = Path("llama.cpp/build/bin/llama-server")
+# llama.cpp is cloned and built into the project root (see README); anchored
+# to this file's own location rather than the caller's cwd so these resolve
+# correctly regardless of where quantix is invoked from.
+PROJECT_ROOT = Path(__file__).resolve().parent
+LLAMA_CPP_DIR = PROJECT_ROOT / "llama.cpp"
+CONVERT_SCRIPT = LLAMA_CPP_DIR / "convert_hf_to_gguf.py"
+QUANTIZE_BIN = LLAMA_CPP_DIR / "build/bin/llama-quantize"
+BENCH_BIN = LLAMA_CPP_DIR / "build/bin/llama-bench"
+SERVER_BIN = LLAMA_CPP_DIR / "build/bin/llama-server"
 
 # llama-bench defaults, matching the project's standard benchmark invocation.
 DEFAULT_PROMPT_SIZES = [128, 512, 2048]

@@ -2,6 +2,11 @@
 models/
 results/
 
+# llama.cpp is a build dependency, cloned and compiled locally per the
+# README rather than vendored in this repo (it's a ~1.7GB C++ project with
+# its own git history).
+llama.cpp/
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]

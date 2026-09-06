@@ -1,24 +1,54 @@
 [project]
 name = "quantix"
 version = "0.1.0"
-description = "Add your description here"
+description = "A CLI for quantizing LLMs with llama.cpp and measuring the tradeoffs: size, speed, latency, memory, and quality (MMLU/GSM8K)."
 readme = "README.md"
 requires-python = ">=3.12"
+license = "MIT"
+authors = [{ name = "Alireza", email = "alireza.lm69@gmail.com" }]
+keywords = ["llm", "quantization", "gguf", "llama.cpp", "benchmarking"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+# Core: enough to download models, quantize, benchmark, serve, and run the
+# full pipeline's throughput/latency/memory measurements. `convert` and the
+# MMLU/GSM8K quality evals need the optional extras below.
 dependencies = [
-    "accelerate>=1.14.0",
-    "gguf>=0.1.0",
     "huggingface-hub>=0.36.2",
-    "ipykernel>=7.3.0",
-    "lm-eval>=0.4.13",
-    "matplotlib>=3.11.1",
     "numpy~=1.26.4",
-    "protobuf>=4.21.0,<5.0.0",
     "psutil>=7.2.2",
+    "typer>=0.24.2",
+]
+
+[project.optional-dependencies]
+# `quantix convert` (HF -> GGUF): llama.cpp's convert_hf_to_gguf.py runs in
+# this same environment (via sys.executable), so it needs these installed.
+convert = [
+    "gguf>=0.1.0",
+    "protobuf>=4.21.0,<5.0.0",
     "sentencepiece>=0.1.98,<0.3.0",
     "torch==2.11.0",
     "transformers==4.57.6",
-    "typer>=0.24.2",
 ]
+# `quantix run` / utils.mmlu_accuracy() / utils.gsm8k_accuracy().
+eval = ["lm-eval>=0.4.13"]
+# scripts/plot_results.py.
+viz = ["matplotlib>=3.11.1"]
+all = ["quantix[convert,eval,viz]"]
+
+[project.scripts]
+quantix = "quantix:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+include = ["quantix.py", "utils.py"]
 
 [tool.uv.sources]
 torch = { index = "pytorch-cpu" }

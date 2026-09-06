@@ -9,7 +9,6 @@ import time
 import urllib.request
 from pathlib import Path
 
-import lm_eval
 import numpy as np
 import psutil
 
@@ -17,6 +16,18 @@ import psutil
 # correctly whether called from the project root or a notebook under it.
 PROJECT_ROOT = Path(__file__).resolve().parent
 SERVER_BIN = PROJECT_ROOT / "llama.cpp/build/bin/llama-server"
+
+
+def _import_lm_eval():
+    """Import lm-evaluation-harness, the [eval] extra, on first use."""
+    try:
+        import lm_eval
+    except ImportError as e:
+        raise ImportError(
+            "MMLU/GSM8K evaluation requires lm-evaluation-harness. "
+            "Install it with: pip install 'quantix[eval]'"
+        ) from e
+    return lm_eval
 
 
 def _load_bench(bench_file: str) -> list[dict]:
@@ -338,6 +349,8 @@ def mmlu_accuracy(
         FileNotFoundError: If llama-server hasn't been built.
         TimeoutError: If the server doesn't become ready in time.
     """
+    lm_eval = _import_lm_eval()
+
     with _running_server(model, host, port, ctx_size, ngl):
         results = lm_eval.simple_evaluate(
             model="gguf",
@@ -383,6 +396,8 @@ def gsm8k_accuracy(
         FileNotFoundError: If llama-server hasn't been built.
         TimeoutError: If the server doesn't become ready in time.
     """
+    lm_eval = _import_lm_eval()
+
     with _running_server(model, host, port, ctx_size, ngl):
         results = lm_eval.simple_evaluate(
             model="gguf",
