@@ -1,13 +1,17 @@
 """Quantix CLI: download and quantize LLMs."""
 
+import csv
 import enum
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Optional
 
 import typer
+
+import utils
 
 app = typer.Typer(help="Quantix: download and quantize LLMs.")
 
@@ -20,16 +24,26 @@ DEFAULT_GGUF_DIR = Path("models/gguf")
 # Default root for benchmark results.
 DEFAULT_RESULTS_DIR = Path("results/raw")
 
+# Default root for the summary CSV produced by `run`.
+DEFAULT_PROCESSED_DIR = Path("results/processed")
+
 # llama.cpp is vendored (cloned) at the project root; see README for setup.
 CONVERT_SCRIPT = Path("llama.cpp/convert_hf_to_gguf.py")
 QUANTIZE_BIN = Path("llama.cpp/build/bin/llama-quantize")
 BENCH_BIN = Path("llama.cpp/build/bin/llama-bench")
+SERVER_BIN = Path("llama.cpp/build/bin/llama-server")
 
 # llama-bench defaults, matching the project's standard benchmark invocation.
 DEFAULT_PROMPT_SIZES = [128, 512, 2048]
 DEFAULT_GEN_TOKENS = 128
 DEFAULT_REPETITIONS = 10
 DEFAULT_NGL = 99
+
+# llama-server defaults, matching the project's standard serve invocation.
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 8080
+DEFAULT_CTX_SIZE = 4096
+DEFAULT_PARALLEL = 1
 
 
 class GGUFOutType(str, enum.Enum):
@@ -400,6 +414,248 @@ def benchmark_all(
     ]
 
 
+def serve_model(
+    model: Path,
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_PORT,
+    ctx_size: int = DEFAULT_CTX_SIZE,
+    parallel: int = DEFAULT_PARALLEL,
+    ngl: int = DEFAULT_NGL,
+    cache_prompt: bool = False,
+) -> int:
+    """Serve a GGUF model over HTTP with llama.cpp's llama-server.
+
+    Runs llama-server in the foreground; this call blocks until the server
+    process exits (e.g. via Ctrl+C).
+
+    Args:
+        model: Path to the GGUF file to serve.
+        host: Address to bind to.
+        port: Port to listen on.
+        ctx_size: Prompt context size (-c).
+        parallel: Number of server slots (--parallel).
+        ngl: Number of layers to offload to the GPU (-ngl).
+        cache_prompt: Whether to enable prompt caching. Off by default,
+            matching the project's standard invocation (--no-cache-prompt).
+
+    Returns:
+        The server process's exit code.
+
+    Raises:
+        typer.Exit: If llama-server hasn't been built.
+    """
+    if not SERVER_BIN.exists():
+        typer.secho(
+            f"{SERVER_BIN} not found. Build llama.cpp first (see README).",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    command = [
+        str(SERVER_BIN),
+        "-m",
+        str(model),
+        "-ngl",
+        str(ngl),
+        "-c",
+        str(ctx_size),
+        "--parallel",
+        str(parallel),
+        "--host",
+        host,
+        "--port",
+        str(port),
+    ]
+    if not cache_prompt:
+        command.append("--no-cache-prompt")
+
+    typer.secho(f"Serving {model} on http://{host}:{port}", fg=typer.colors.CYAN)
+    # Stream straight to the terminal so llama-server's own request logging
+    # renders live; this blocks until the server exits (e.g. Ctrl+C).
+    result = subprocess.run(command)
+    return result.returncode
+
+
+# Column order for the summary CSV `run` writes.
+SUMMARY_CSV_FIELDS = [
+    "variant",
+    "size_mb",
+    "compression_ratio",
+    "pp128_tps",
+    "pp512_tps",
+    "pp2048_tps",
+    "tg128_tps",
+    "ttft_median_ms",
+    "ttft_p95_ms",
+    "e2e_median_ms",
+    "peak_rss_mb",
+    "mmlu_acc",
+    "gsm8k_em",
+    "mmlu_retention",
+    "gsm8k_retention",
+]
+
+
+def run_all(
+    latency_runs: int = DEFAULT_REPETITIONS,
+    limit: Optional[int] = None,
+    outfile: Optional[Path] = None,
+) -> Path:
+    """Run the full benchmark/quality pipeline over every GGUF model and write a summary CSV.
+
+    For each .gguf file in models/gguf, this reuses benchmark_model() (via
+    llama-bench) for throughput, utils.measure_latency_stats() for latency
+    and peak memory, and utils.mmlu_accuracy()/utils.gsm8k_accuracy() for
+    quality, then derives compression_ratio and per-metric retention against
+    the F16 file.
+
+    Args:
+        latency_runs: Number of latency samples per model (see
+            measure_latency_stats()'s n_runs).
+        limit: Optional cap on MMLU/GSM8K examples per subject/task (for
+            quick smoke tests; the full runs can take a long time).
+        outfile: Path to write the summary CSV to. Defaults to
+            results/processed/summary.csv.
+
+    Returns:
+        The path the summary CSV was written to.
+
+    Raises:
+        typer.Exit: If models/gguf has no .gguf files.
+    """
+    gguf_files = sorted(DEFAULT_GGUF_DIR.glob("*.gguf"))
+    if not gguf_files:
+        typer.secho(f"No .gguf files found in {DEFAULT_GGUF_DIR}.", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1)
+
+    # F16 is the uncompressed baseline every ratio/retention is measured against.
+    base_file = next((f for f in gguf_files if _model_tag(f) == "F16"), gguf_files[0])
+
+    total = len(gguf_files)
+    typer.secho(
+        f"\nRunning full pipeline on {total} model{'s' if total != 1 else ''} "
+        f"from {DEFAULT_GGUF_DIR} (baseline: {_model_tag(base_file)})",
+        fg=typer.colors.MAGENTA,
+        bold=True,
+    )
+    if limit is not None:
+        typer.secho(
+            f"Quality evals capped at {limit} example(s)/subject (smoke-test mode).",
+            fg=typer.colors.YELLOW,
+        )
+    pipeline_start = time.monotonic()
+
+    rows = {}
+    for i, gguf_file in enumerate(gguf_files, start=1):
+        variant = _model_tag(gguf_file)
+        model_start = time.monotonic()
+        typer.secho(f"\n[{i}/{total}] === {variant} ({gguf_file.name}) ===", fg=typer.colors.CYAN, bold=True)
+
+        typer.secho("  -> throughput benchmark (llama-bench)...", fg=typer.colors.WHITE)
+        step_start = time.monotonic()
+        bench_file = benchmark_model(gguf_file)
+        pp = utils.prompt_throughput(str(bench_file))
+        tg = utils.generation_throughput(str(bench_file))
+        typer.secho(
+            f"     done in {time.monotonic() - step_start:.1f}s "
+            f"(pp512 {pp.get(512, float('nan')):.1f} tok/s, tg128 {tg.get(128, float('nan')):.1f} tok/s)",
+            fg=typer.colors.BRIGHT_BLACK,
+        )
+
+        typer.secho(f"  -> latency/memory profile ({latency_runs} requests)...", fg=typer.colors.WHITE)
+        step_start = time.monotonic()
+        latency = utils.measure_latency_stats(str(gguf_file), n_runs=latency_runs)
+        typer.secho(
+            f"     done in {time.monotonic() - step_start:.1f}s "
+            f"(TTFT median {latency['ttft_median_ms']:.0f}ms, peak RSS {latency['peak_rss_mb']:.0f}MB)",
+            fg=typer.colors.BRIGHT_BLACK,
+        )
+
+        typer.secho("  -> MMLU eval...", fg=typer.colors.WHITE)
+        step_start = time.monotonic()
+        mmlu = utils.mmlu_accuracy(str(gguf_file), limit=limit)
+        typer.secho(
+            f"     done in {time.monotonic() - step_start:.1f}s (accuracy {mmlu:.1%})",
+            fg=typer.colors.BRIGHT_BLACK,
+        )
+
+        typer.secho("  -> GSM8K eval...", fg=typer.colors.WHITE)
+        step_start = time.monotonic()
+        gsm8k = utils.gsm8k_accuracy(str(gguf_file), limit=limit)
+        typer.secho(
+            f"     done in {time.monotonic() - step_start:.1f}s (exact match {gsm8k:.1%})",
+            fg=typer.colors.BRIGHT_BLACK,
+        )
+
+        rows[variant] = {
+            "variant": variant,
+            "size_mb": gguf_file.stat().st_size / 1_000_000,
+            "compression_ratio": utils.compression_ratio(str(gguf_file), str(base_file)),
+            "pp128_tps": pp.get(128),
+            "pp512_tps": pp.get(512),
+            "pp2048_tps": pp.get(2048),
+            "tg128_tps": tg.get(128),
+            "ttft_median_ms": latency["ttft_median_ms"],
+            "ttft_p95_ms": latency["ttft_p95_ms"],
+            "e2e_median_ms": latency["e2e_median_ms"],
+            "peak_rss_mb": latency["peak_rss_mb"],
+            "mmlu_acc": mmlu,
+            "gsm8k_em": gsm8k,
+        }
+
+        typer.secho(
+            f"[{i}/{total}] {variant} complete in {time.monotonic() - model_start:.1f}s "
+            f"({total - i} model{'s' if total - i != 1 else ''} remaining)",
+            fg=typer.colors.GREEN,
+        )
+
+    base_variant = _model_tag(base_file)
+    base_mmlu = rows[base_variant]["mmlu_acc"]
+    base_gsm8k = rows[base_variant]["gsm8k_em"]
+    for row in rows.values():
+        row["mmlu_retention"] = row["mmlu_acc"] / base_mmlu
+        row["gsm8k_retention"] = row["gsm8k_em"] / base_gsm8k
+
+    if outfile is None:
+        outfile = DEFAULT_PROCESSED_DIR / "summary.csv"
+    outfile.parent.mkdir(parents=True, exist_ok=True)
+
+    # F16 first, then the standard quantization order; anything unrecognized
+    # (a custom outfile name) is appended at the end rather than dropped.
+    order = ["F16", *QUANT_TYPES]
+    ordered_variants = [v for v in order if v in rows] + [v for v in rows if v not in order]
+
+    with open(outfile, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=SUMMARY_CSV_FIELDS)
+        writer.writeheader()
+        for variant in ordered_variants:
+            writer.writerow(rows[variant])
+
+    elapsed_total = time.monotonic() - pipeline_start
+    typer.secho(
+        f"\nAll {total} models evaluated in {elapsed_total / 60:.1f} min.",
+        fg=typer.colors.MAGENTA,
+        bold=True,
+    )
+    typer.secho(
+        f"{'variant':<10} {'size (MB)':>10} {'ratio':>7} {'pp512':>9} {'tg128':>9} "
+        f"{'mmlu ret.':>10} {'gsm8k ret.':>11}",
+        fg=typer.colors.WHITE,
+        bold=True,
+    )
+    for variant in ordered_variants:
+        row = rows[variant]
+        typer.secho(
+            f"{variant:<10} {row['size_mb']:>10.1f} {row['compression_ratio']:>6.2f}x "
+            f"{row['pp512_tps'] or 0:>9.1f} {row['tg128_tps'] or 0:>9.1f} "
+            f"{row['mmlu_retention']:>9.1%} {row['gsm8k_retention']:>10.1%}",
+        )
+
+    typer.secho(f"\nDone: {outfile}", fg=typer.colors.GREEN)
+    return outfile
+
+
 @app.command()
 def quantize(
     model: Path = typer.Argument(
@@ -492,6 +748,51 @@ def benchmark(
         benchmark_model(
             model, prompt_sizes=sizes, gen_tokens=gen_tokens, repetitions=repetitions, ngl=ngl, outfile=outfile
         )
+
+
+@app.command()
+def serve(
+    model: Path = typer.Argument(
+        ..., help="GGUF file to serve, e.g. models/gguf/llama-3.2-1b-instruct-Q4_K_M.gguf"
+    ),
+    host: str = typer.Option(DEFAULT_HOST, "--host", help="Address to bind to."),
+    port: int = typer.Option(DEFAULT_PORT, "--port", help="Port to listen on."),
+    ctx_size: int = typer.Option(
+        DEFAULT_CTX_SIZE, "--ctx-size", "-c", help="Prompt context size."
+    ),
+    parallel: int = typer.Option(
+        DEFAULT_PARALLEL, "--parallel", help="Number of server slots."
+    ),
+    ngl: int = typer.Option(DEFAULT_NGL, "--ngl", help="Number of layers to offload to the GPU."),
+    cache_prompt: bool = typer.Option(
+        False, "--cache-prompt", help="Enable prompt caching (default: disabled)."
+    ),
+):
+    """Serve a GGUF model over HTTP with llama-server."""
+    serve_model(
+        model, host=host, port=port, ctx_size=ctx_size, parallel=parallel, ngl=ngl, cache_prompt=cache_prompt
+    )
+
+
+@app.command(name="run")
+def run_command(
+    latency_runs: int = typer.Option(
+        DEFAULT_REPETITIONS, "--latency-runs", help="Number of latency samples per model."
+    ),
+    limit: Optional[int] = typer.Option(
+        None,
+        "--limit",
+        help="Cap MMLU/GSM8K examples per subject/task (for a quick smoke test; full runs are slow).",
+    ),
+    outfile: Optional[Path] = typer.Option(
+        None,
+        "--outfile",
+        "-o",
+        help="Path to write the summary CSV to (default: results/processed/summary.csv).",
+    ),
+):
+    """Benchmark, latency-test, and evaluate every GGUF model, writing one summary CSV."""
+    run_all(latency_runs=latency_runs, limit=limit, outfile=outfile)
 
 
 @app.command()
