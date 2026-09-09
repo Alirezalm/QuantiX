@@ -1,0 +1,403 @@
+"""The `quantix` command line.
+
+Argument parsing and user-facing output only: every command here delegates to
+`engine/` or `pipeline/`. The one piece of logic it owns is turning a
+QuantixError into a red message and an exit code, which is why the layers
+below it never need to import Typer.
+"""
+
+import sys
+from pathlib import Path
+from typing import List, Optional
+
+import typer
+
+from . import console
+from .config import (
+    DEFAULT_CTX_SIZE,
+    DEFAULT_DB_PATH,
+    DEFAULT_GEN_TOKENS,
+    DEFAULT_HOST,
+    DEFAULT_NGL,
+    DEFAULT_PARALLEL,
+    DEFAULT_PORT,
+    DEFAULT_PROCESSED_DIR,
+    DEFAULT_PROMPT_SIZES,
+    DEFAULT_REPETITIONS,
+    GGUFOutType,
+    QuantType,
+)
+from .db.store import Store
+from .engine.hub import download_model
+from .engine.llamacpp import benchmark_model, convert_to_gguf, quantize_model, serve_model
+from .errors import QuantixError
+from .export import export_run_csv, import_summary_csv
+from .pipeline import RUN_PHASES, benchmark_all, quantize_all, run_all
+
+app = typer.Typer(help="Quantix: download and quantize LLMs.")
+
+
+@app.callback()
+def callback():
+    """Quantix: download and quantize LLMs."""
+    # Typer collapses a single-command app to the top level (e.g. `quantix
+    # MODEL_ID` instead of `quantix download MODEL_ID`). Registering this
+    # callback keeps `download` addressable as an explicit subcommand as
+    # more commands (e.g. `quantize`) are added.
+
+
+@app.command()
+def quantize(
+    model: Path = typer.Argument(
+        ...,
+        help="Base GGUF file to quantize, e.g. models/gguf/llama-3.2-1b-instruct-F16.gguf",
+    ),
+    quant_type: QuantType = typer.Option(
+        QuantType.q4_k_m,
+        "--type",
+        "-t",
+        help="Quantization type, or 'all' to produce every supported type.",
+    ),
+    outfile: Optional[Path] = typer.Option(
+        None,
+        "--outfile",
+        "-o",
+        help=(
+            "Path to write the quantized file to (default: "
+            "models/gguf/<model-name>-<TYPE>.gguf). Not valid with --type all."
+        ),
+    ),
+):
+    """Quantize a GGUF file to one (or all) lower-precision formats."""
+    if quant_type is QuantType.all:
+        if outfile is not None:
+            raise QuantixError(
+                "--outfile can't be used with --type all, since it produces multiple files."
+            )
+        quantize_all(model)
+    else:
+        quantize_model(model, quant_type.value, outfile=outfile)
+
+
+@app.command()
+def benchmark(
+    model: Optional[Path] = typer.Argument(
+        None,
+        help="GGUF file to benchmark, e.g. models/gguf/llama-3.2-1b-instruct-Q4_K_M.gguf. Omit with --all.",
+    ),
+    all_models: bool = typer.Option(
+        False, "--all", help="Benchmark every GGUF file in models/gguf instead of a single model."
+    ),
+    prompt_sizes: str = typer.Option(
+        ",".join(str(p) for p in DEFAULT_PROMPT_SIZES),
+        "--prompt-sizes",
+        "-p",
+        help="Comma-separated prompt sizes to test.",
+    ),
+    gen_tokens: int = typer.Option(
+        DEFAULT_GEN_TOKENS, "--gen-tokens", "-n", help="Tokens to generate per test."
+    ),
+    repetitions: int = typer.Option(
+        DEFAULT_REPETITIONS, "--repetitions", "-r", help="Repetitions per test."
+    ),
+    ngl: int = typer.Option(
+        DEFAULT_NGL, "--ngl", help="Number of layers to offload to the GPU."
+    ),
+    outfile: Optional[Path] = typer.Option(
+        None,
+        "--outfile",
+        "-o",
+        help=(
+            "Path to write the JSON results to (default: "
+            "results/raw/<model-tag>_bench.json). Not valid with --all."
+        ),
+    ),
+):
+    """Benchmark a GGUF model (or every GGUF model) with llama-bench."""
+    sizes = [int(p) for p in prompt_sizes.split(",")]
+
+    if all_models:
+        if model is not None:
+            raise QuantixError("Pass either MODEL or --all, not both.")
+        if outfile is not None:
+            raise QuantixError(
+                "--outfile can't be used with --all, since it produces multiple files."
+            )
+        benchmark_all(prompt_sizes=sizes, gen_tokens=gen_tokens, repetitions=repetitions, ngl=ngl)
+    else:
+        if model is None:
+            raise QuantixError("MODEL is required unless --all is given.")
+        benchmark_model(
+            model, prompt_sizes=sizes, gen_tokens=gen_tokens, repetitions=repetitions,
+            ngl=ngl, outfile=outfile,
+        )
+
+
+@app.command()
+def serve(
+    model: Path = typer.Argument(
+        ..., help="GGUF file to serve, e.g. models/gguf/llama-3.2-1b-instruct-Q4_K_M.gguf"
+    ),
+    host: str = typer.Option(DEFAULT_HOST, "--host", help="Address to bind to."),
+    port: int = typer.Option(DEFAULT_PORT, "--port", help="Port to listen on."),
+    ctx_size: int = typer.Option(
+        DEFAULT_CTX_SIZE, "--ctx-size", "-c", help="Prompt context size."
+    ),
+    parallel: int = typer.Option(
+        DEFAULT_PARALLEL, "--parallel", help="Number of server slots."
+    ),
+    ngl: int = typer.Option(DEFAULT_NGL, "--ngl", help="Number of layers to offload to the GPU."),
+    cache_prompt: bool = typer.Option(
+        False, "--cache-prompt", help="Enable prompt caching (default: disabled)."
+    ),
+):
+    """Serve a GGUF model over HTTP with llama-server."""
+    serve_model(
+        model, host=host, port=port, ctx_size=ctx_size, parallel=parallel,
+        ngl=ngl, cache_prompt=cache_prompt,
+    )
+
+
+@app.command(name="run")
+def run_command(
+    latency_runs: int = typer.Option(
+        DEFAULT_REPETITIONS, "--latency-runs", help="Number of latency samples per model."
+    ),
+    limit: Optional[int] = typer.Option(
+        None,
+        "--limit",
+        help="Cap MMLU/GSM8K examples per subject/task (for a quick smoke test; full runs are slow).",
+    ),
+    outfile: Optional[Path] = typer.Option(
+        None,
+        "--outfile",
+        "-o",
+        help="Path to write the summary CSV to (default: results/processed/summary.csv).",
+    ),
+    phase: Optional[List[str]] = typer.Option(
+        None,
+        "--phase",
+        "-p",
+        help=(
+            "Measurement phase to run; repeat to pick several. "
+            f"Choices: {', '.join(RUN_PHASES)}. Default: all of them."
+        ),
+    ),
+):
+    """Benchmark, latency-test, and evaluate every GGUF model, writing one summary CSV.
+
+    Pass --phase to measure only part of the set: the columns of a skipped
+    phase are written empty, and the CSV keeps its full header either way.
+    """
+    run_all(latency_runs=latency_runs, limit=limit, outfile=outfile, phases=phase or None)
+
+
+@app.command()
+def convert(
+    model_dir: Path = typer.Argument(
+        ...,
+        help="Local Hugging Face model directory to convert, e.g. models/hf/Llama-3.2-1B-Instruct",
+    ),
+    outfile: Optional[Path] = typer.Option(
+        None,
+        "--outfile",
+        "-o",
+        help="Path to write the GGUF file to (default: models/gguf/<model-name>-<OUTTYPE>.gguf).",
+    ),
+    outtype: GGUFOutType = typer.Option(
+        GGUFOutType.f16, "--outtype", "-t", help="Output tensor type."
+    ),
+):
+    """Convert a local Hugging Face model directory to a GGUF file."""
+    convert_to_gguf(model_dir, outfile=outfile, outtype=outtype.value)
+
+
+@app.command()
+def ui(
+    host: str = typer.Option("127.0.0.1", "--host", help="Address to bind the UI to."),
+    port: int = typer.Option(8000, "--port", help="Port to serve the UI on."),
+    open_browser: bool = typer.Option(
+        True, "--open/--no-open", help="Open a browser window on startup."
+    ),
+):
+    """Launch the local web UI for driving Quantix from a browser."""
+    try:
+        from .webui import app as webui
+    except ImportError as exc:
+        raise QuantixError(f"The web UI needs the `ui` extra: pip install -e '.[ui]'  ({exc})")
+
+    typer.secho(f"Quantix UI on http://{host}:{port}", fg=typer.colors.CYAN, bold=True)
+    console.detail(
+        "Verbose llama.cpp output stays here; the browser shows phase progress. "
+        "Ctrl+C stops the UI and any job it is running."
+    )
+    webui.serve_ui(host=host, port=port, open_browser=open_browser)
+
+
+@app.command()
+def download(
+    model_id: str = typer.Argument(
+        ..., help="Hugging Face repo id, e.g. meta-llama/Llama-3.2-1B-Instruct"
+    ),
+    local_dir: Optional[Path] = typer.Option(
+        None,
+        "--local-dir",
+        "-d",
+        help="Destination directory (default: models/hf/<repo-name>).",
+    ),
+    revision: Optional[str] = typer.Option(
+        None, "--revision", "-r", help="Branch, tag, or commit SHA to download."
+    ),
+):
+    """Download a model from the Hugging Face Hub into the local models directory."""
+    download_model(model_id, local_dir=local_dir, revision=revision)
+
+
+db_app = typer.Typer(help="Inspect and export the measurement database.")
+app.add_typer(db_app, name="db")
+
+
+def _resolve_run(store: Store, run: Optional[int]) -> int:
+    """Return the run to act on: the one named, or the most recent."""
+    run_id = run if run is not None else store.latest_run_id()
+    if run_id is None:
+        raise QuantixError(
+            "The database has no runs yet. Record one with `quantix run`, or load an "
+            "existing CSV with `quantix db import`."
+        )
+    if store.get_run(run_id) is None:
+        raise QuantixError(f"No run {run_id} in the database.")
+    return run_id
+
+
+@db_app.command("init")
+def db_init(
+    path: Path = typer.Option(DEFAULT_DB_PATH, "--path", help="Database file to create."),
+):
+    """Create the measurement database, or migrate an existing one forward."""
+    with Store.open(path) as store:
+        version = store.conn.execute("PRAGMA user_version").fetchone()[0]
+    console.success(f"Database ready at {path} (schema version {version}).")
+
+
+@db_app.command("runs")
+def db_runs(
+    path: Path = typer.Option(DEFAULT_DB_PATH, "--path", help="Database file to read."),
+    limit: int = typer.Option(20, "--limit", "-n", help="How many runs to list."),
+):
+    """List recorded runs, newest first."""
+    with Store.open(path) as store:
+        runs = store.list_runs(limit=limit)
+
+    if not runs:
+        console.notice("No runs recorded yet.")
+        return
+
+    console.table_header(f"{'id':>4}  {'started':<26} {'status':<10} {'label'}")
+    for run in runs:
+        console.plain(
+            f"{run['id']:>4}  {run['started_at']:<26} {run['status']:<10} {run['label'] or ''}"
+        )
+
+
+@db_app.command("show")
+def db_show(
+    run: Optional[int] = typer.Argument(None, help="Run id. Defaults to the most recent."),
+    path: Path = typer.Option(DEFAULT_DB_PATH, "--path", help="Database file to read."),
+):
+    """Show one run's provenance, checks, and measurement count."""
+    with Store.open(path) as store:
+        run_id = _resolve_run(store, run)
+        record = store.get_run(run_id)
+        measurements = store.measurements_for_run(run_id)
+        checks = store.checks_for_run(run_id)
+
+    console.heading(f"Run {run_id}  [{record['status']}]")
+    for field in ("started_at", "finished_at", "label", "quantix_version",
+                  "llama_build_commit", "host", "os", "cpu_info", "gpu_info", "backends"):
+        if record.get(field):
+            console.plain(f"  {field:<20} {record[field]}")
+    console.plain(f"  {'params':<20} {record['params_json']}")
+
+    families = sorted({m['family'] for m in measurements})
+    variants = sorted({m['variant'] for m in measurements})
+    console.plain(f"  {'families':<20} {', '.join(families) or 'none'}")
+    console.plain(f"  {'variants':<20} {', '.join(variants) or 'none'}")
+    console.plain(f"  {'measurements':<20} {len(measurements)}")
+
+    if checks:
+        console.table_header("\nChecks")
+        for check in checks:
+            line = f"  {check['status']:<6} {check['name']:<16} {check['detail'] or ''}"
+            if check["status"] == "pass":
+                console.success(line)
+            elif check["status"] == "warn":
+                console.notice(line)
+            else:
+                console.error(line)
+    if record["notes"]:
+        console.detail(f"\n  {record['notes']}")
+
+
+@db_app.command("export")
+def db_export(
+    run: Optional[int] = typer.Argument(None, help="Run id. Defaults to the most recent."),
+    path: Path = typer.Option(DEFAULT_DB_PATH, "--path", help="Database file to read."),
+    outfile: Optional[Path] = typer.Option(
+        None, "--outfile", "-o",
+        help="CSV to write (default: results/processed/summary.csv).",
+    ),
+    family: Optional[str] = typer.Option(
+        None, "--family",
+        help="Model family to export. Required when a run covers more than one.",
+    ),
+):
+    """Export a run as a summary CSV in the legacy 15-column format."""
+    outfile = outfile or DEFAULT_PROCESSED_DIR / "summary.csv"
+    with Store.open(path) as store:
+        run_id = _resolve_run(store, run)
+        written = export_run_csv(store, run_id, outfile, family=family)
+    console.success(f"Exported run {run_id} -> {written}")
+
+
+@db_app.command("import")
+def db_import(
+    csv_file: Path = typer.Argument(..., help="Summary CSV written by an earlier quantix run."),
+    path: Path = typer.Option(DEFAULT_DB_PATH, "--path", help="Database file to write to."),
+    family: str = typer.Option(
+        "imported", "--family",
+        help="Model family to file these variants under; the flat CSV has no column for it.",
+    ),
+    label: Optional[str] = typer.Option(None, "--label", help="Human name for the imported run."),
+):
+    """Load a pre-database summary CSV into the store as one completed run.
+
+    The CSV carries no provenance, so the imported run is flagged with a
+    `provenance` warning rather than presented as if its environment were known.
+    """
+    with Store.open(path) as store:
+        run_id = import_summary_csv(store, csv_file, family=family, label=label)
+        count = len(store.measurements_for_run(run_id))
+    console.success(f"Imported {csv_file} as run {run_id} ({count} measurements).")
+    console.notice(
+        "Provenance is unknown for imported runs: machine, backend, llama.cpp commit "
+        "and run parameters were not recorded by the CSV format."
+    )
+
+
+def main():
+    """CLI entry point.
+
+    Renders a QuantixError raised anywhere below as the red one-liner the
+    commands used to print themselves, and exits with the code it carries so
+    a failing llama.cpp tool's status still reaches the shell.
+    """
+    try:
+        app()
+    except QuantixError as exc:
+        console.error(str(exc))
+        sys.exit(exc.exit_code)
+
+
+if __name__ == "__main__":
+    main()

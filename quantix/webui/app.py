@@ -40,7 +40,7 @@ from fastapi.staticfiles import StaticFiles
 
 import quantix
 
-STATIC_DIR = Path(__file__).resolve().parent / "webui_static"
+STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 # Keep the UI's "recent activity" tail short: it is a status readout, not a
 # log viewer. The terminal running `quantix ui` has the unabridged output.
@@ -368,18 +368,18 @@ def api_models() -> dict:
     # Sizes are quoted against the base file of the same model, so a quantized
     # file can show what it actually bought without the UI re-deriving it.
     base_size = {
-        quantix._model_name(f): f.stat().st_size
+        quantix.model_family(f): f.stat().st_size
         for f in files if quantix.is_base_gguf(f)
     }
     gguf = []
     for f in files:
-        model = quantix._model_name(f)
+        model = quantix.model_family(f)
         size = f.stat().st_size
         base = base_size.get(model)
         gguf.append({
             "name": f.name,
             "path": str(f),
-            "variant": quantix._model_tag(f),
+            "variant": quantix.model_variant(f),
             "model": model,
             "size_mb": size / 1_000_000,
             # Only a full-precision file may be quantized; see is_base_gguf.
@@ -444,7 +444,7 @@ async def job_quantize(request: Request) -> dict:
         raise HTTPException(
             status_code=400,
             detail=(
-                f"{path.name} is already quantized ({quantix._model_tag(path)}). "
+                f"{path.name} is already quantized ({quantix.model_variant(path)}). "
                 "Quantize the full-precision base file "
                 f"({', '.join(t.upper() for t in quantix.BASE_OUTTYPES)}) instead — "
                 "every variant should come from the same original weights."
@@ -543,26 +543,26 @@ async def job_run(request: Request) -> dict:
 
 @app.post("/api/jobs/plot")
 async def job_plot(request: Request) -> dict:
-    """Generate the figure set by running scripts/plot_results.py."""
+    """Generate the figure set by running the quantix.plots module."""
     body = await request.json()
     csv_path = body.get("csv") or str(quantix.DEFAULT_PROCESSED_DIR / "summary.csv")
     csv_file = _contained(Path(csv_path), quantix.DEFAULT_PROCESSED_DIR)
     if not csv_file.is_file():
         raise HTTPException(status_code=400, detail=f"{csv_path} not found.")
 
-    script = Path(__file__).resolve().parent / "scripts" / "plot_results.py"
     outdir = Path("results") / "figures"
 
     def target(_p, _c):
         import sys
 
         result = subprocess.run(
-            [sys.executable, str(script), "--csv", str(csv_file), "--outdir", str(outdir)],
+            [sys.executable, "-m", "quantix.plots",
+             "--csv", str(csv_file), "--outdir", str(outdir)],
             capture_output=True, text=True,
         )
         if result.returncode != 0:
             raise RuntimeError(
-                (result.stderr or result.stdout or "plot_results.py failed").strip().splitlines()[-1]
+                (result.stderr or result.stdout or "figure generation failed").strip().splitlines()[-1]
             )
         print(result.stdout.strip())
         return {"outdir": str(outdir)}
@@ -876,7 +876,7 @@ async def api_serve_start(request: Request) -> dict:
     _SERVER["process"] = process
     _SERVER["info"] = {
         "model": path.name,
-        "variant": quantix._model_tag(path),
+        "variant": quantix.model_variant(path),
         "url": f"http://{host}:{port}",
         "pid": process.pid,
         "started_at": time.time(),

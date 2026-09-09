@@ -36,7 +36,7 @@ convert = [
 ]
 # `quantix run` / utils.mmlu_accuracy() / utils.gsm8k_accuracy().
 eval = ["lm-eval>=0.4.13"]
-# scripts/plot_results.py.
+# quantix.plots (`python -m quantix.plots`, or scripts/plot_results.py).
 viz = ["matplotlib>=3.11.1"]
 # `quantix ui` (the local web interface).
 ui = [
@@ -47,14 +47,14 @@ ui = [
 all = ["quantix[convert,eval,ui,viz]"]
 
 [project.scripts]
-quantix = "quantix:main"
+quantix = "quantix.cli:main"
 
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-include = ["quantix.py", "utils.py", "webui.py", "webui_static"]
+packages = ["quantix"]
 
 [tool.uv.sources]
 torch = { index = "pytorch-cpu" }

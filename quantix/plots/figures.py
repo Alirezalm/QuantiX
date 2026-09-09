@@ -1,6 +1,6 @@
 """Plot the benchmark/quality summary produced by `quantix run`.
 
-Reads results/processed/summary.csv (see quantix.py's SUMMARY_CSV_FIELDS) and
+Reads results/processed/summary.csv (see quantix.export's SUMMARY_CSV_FIELDS) and
 writes the figure set (PNG + PDF) to results/figures/:
 
   1. GGUF model size                      7. MMLU accuracy
@@ -15,7 +15,7 @@ empty columns for the phases that were skipped; the figures that depend on them
 are skipped rather than drawn empty.
 
 Usage:
-    python scripts/plot_results.py [--csv PATH] [--outdir DIR]
+    python -m quantix.plots [--csv PATH] [--outdir DIR]
 """
 
 import argparse
@@ -32,12 +32,12 @@ from matplotlib.patches import PathPatch, Rectangle
 from matplotlib.path import Path as MplPath
 from matplotlib.ticker import FuncFormatter
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-PROJECT_ROOT = SCRIPT_DIR.parent
+from ..config import PROJECT_ROOT
+
 DEFAULT_CSV = PROJECT_ROOT / "results" / "processed" / "summary.csv"
 DEFAULT_OUTDIR = PROJECT_ROOT / "results" / "figures"
 
-# Mirrors quantix.py's display order: GGUFOutType.f16 followed by QuantType's
+# Mirrors quantix.config's display order: GGUFOutType.f16 followed by QuantType's
 # real types, from least to most aggressive quantization.
 CANONICAL_ORDER = ["F16", "Q8_0", "Q6_K", "Q5_K_M", "Q4_K_M", "Q3_K_M", "Q2_K"]
 
