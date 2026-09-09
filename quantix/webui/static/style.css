@@ -549,7 +549,8 @@ table.data tr.baseline td { background: #FAF6FF; }
 
 /* ----- measure: the metric picker ----------------------------------- */
 
-.metric-picker {
+.metric-picker,
+.family-picker {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
   gap: 10px;
@@ -557,7 +558,8 @@ table.data tr.baseline td { background: #FAF6FF; }
   padding: 0;
   border: 0;
 }
-.metric-picker legend {
+.metric-picker legend,
+.family-picker legend {
   padding: 0 0 10px;
   font-size: 11.5px; font-weight: 500;
   color: var(--on-surface-variant);
@@ -859,3 +861,122 @@ table.data caption.empty { caption-side: bottom; margin-top: 10px; }
   .subtabs { width: 100%; }
   .subtab { flex: 1; }
 }
+
+/* ---------- run header: provenance for the loaded summary ---------- */
+
+/* Sits above the results it describes. A measurement without its machine,
+   build and parameters is not reproducible, so this is not behind a click. */
+.run-header { display: grid; gap: 12px; }
+
+.run-header-top { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.run-header-top h2 { margin: 0; }
+
+.smoke-badge {
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: .02em;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--warn-container);
+  color: var(--on-warn-container);
+  border: 1px solid #E8C88A;
+}
+.smoke-badge.muted {
+  background: var(--card-high);
+  color: var(--on-surface-variant);
+  border-color: var(--outline-variant);
+  font-weight: 600;
+}
+
+.fact-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 8px 20px;
+}
+.fact { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.fact-label {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: .04em;
+  color: var(--on-surface-variant);
+}
+.fact-value { font-size: 13px; color: var(--on-surface); overflow-wrap: anywhere; }
+.fact-value.mono { font-family: var(--mono); font-size: 12.2px; }
+
+.run-check {
+  margin: 0;
+  padding: 8px 11px;
+  border-radius: var(--radius-sm);
+  font-size: 12.6px;
+  line-height: 1.5;
+  background: var(--card-high);
+  color: var(--on-surface-variant);
+}
+.run-check strong { font-size: 11px; letter-spacing: .05em; margin-right: 4px; }
+.run-check.is-warn { background: var(--warn-container); color: var(--on-warn-container); }
+.run-check.is-fail { background: var(--error-container); color: #6E1712; }
+.run-check.is-pass { background: var(--success-container); color: var(--success); }
+
+.run-params summary {
+  cursor: pointer;
+  font-size: 12.6px;
+  color: var(--on-surface-variant);
+}
+.run-params pre {
+  margin: 8px 0 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--card-high);
+  font-size: 11.8px;
+  line-height: 1.5;
+  max-height: 260px;
+  overflow: auto;
+}
+
+
+/* ---------- multi-model: family grids and figure groups ---------- */
+
+/* One progress grid per model family. Variant names repeat across families,
+   so each grid is captioned rather than merged into one long table. */
+.phase-grids { display: grid; gap: 14px; }
+
+.phase-family {
+  display: flex;
+  align-items: baseline;
+  gap: 9px;
+  padding-top: 2px;
+  font-size: 12.5px;
+}
+.phase-family strong { font-weight: 600; color: var(--on-surface); }
+.phase-family-base {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: .04em;
+  color: var(--on-surface-variant);
+}
+
+/* Group switcher on the Figures tab. The comparison set is the reason to look
+   at a multi-model run, so it is visually distinct from the per-model sets. */
+.figure-chip {
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  transition: border-color .12s, background .12s;
+}
+.figure-chip::before { display: none; }
+.figure-chip:hover { border-color: var(--outline); }
+.figure-chip.is-active {
+  border-color: var(--primary);
+  background: var(--primary-container);
+  color: var(--on-primary-container);
+  font-weight: 600;
+}
+.figure-chip.is-comparison::before {
+  display: inline-block;
+  width: 7px; height: 7px;
+  border-radius: 50%;
+  background: var(--primary);
+  content: "";
+}
+
+#figure-group-note { margin: -6px 0 4px; }

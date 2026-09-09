@@ -20,6 +20,13 @@ const PHASE_LABELS = {
 
 // Columns worth showing in the results table, in reading order, with the
 // formatting each one needs. Anything else in the CSV is appended raw.
+// Written into every summary CSV by `quantix run` so a shared file still says
+// what produced it. Shown in the run header, not as table columns.
+const PROVENANCE_FIELDS = new Set([
+  "run_id", "run_started_at", "host", "cpu_info", "gpu_info", "backends",
+  "llama_build_commit", "quantix_version", "eval_limit",
+]);
+
 const COLUMNS = [
   ["variant", "Variant", (v) => v],
   ["size_mb", "Size", (v) => fmt(v, 0) + " MB"],
@@ -39,7 +46,7 @@ const COLUMNS = [
 ];
 
 let STATUS = null;
-let MODELS = { hf: [], gguf: [] };
+let MODELS = { hf: [], gguf: [], families: [] };
 let SUMMARY = null;                 // { name, rows, path } of the loaded CSV
 let HIDDEN = new Set();             // variants the reader filtered out
 let CHARTS = new Map();             // chart id -> live QX chart instance
@@ -210,6 +217,7 @@ async function loadModels() {
   renderHFList();
   renderGGUFLists();
   renderModelSelects();
+  renderFamilyPicker();
   updateRunScope();
 }
 
@@ -350,19 +358,69 @@ function renderPhasePicker() {
 
 const selectedPhases = () => $$("#phase-picker input[name=phase]:checked").map((i) => i.value);
 
+/**
+ * Checkbox per model family. Hidden entirely when only one model is on disk —
+ * a chooser with a single option is noise, and the CLI default is "everything"
+ * either way.
+ */
+function renderFamilyPicker() {
+  const host = $("#family-picker");
+  const families = (MODELS && MODELS.families) || [];
+  if (families.length < 2) {
+    host.hidden = true;
+    setChildren(host, host.querySelector("legend"));
+    return;
+  }
+  host.hidden = false;
+
+  const previous = new Set($$("input[name=family]:checked", host).map((i) => i.value));
+  const legend = host.querySelector("legend");
+  setChildren(host, legend);
+
+  for (const family of families) {
+    host.append(h("label", { class: "metric" },
+      h("input", {
+        type: "checkbox", name: "family", value: family.name,
+        checked: previous.size ? previous.has(family.name) : true,
+        onchange: updateRunScope,
+      }),
+      h("span", { class: "metric-body" },
+        h("span", { class: "metric-head" },
+          h("strong", { text: family.name }),
+          h("span", { class: "cost fast", text: `${family.variants.length} variants` })),
+        h("span", { class: "metric-sub",
+          text: `baseline ${family.baseline || "—"} · ${fmt(family.total_mb, 0)} MB on disk` }),
+        h("span", { class: "metric-fields" },
+          ...family.variants.map((v) => h("code", { text: v }))))));
+  }
+}
+
+const selectedFamilies = () =>
+  $$("#family-picker input[name=family]:checked").map((i) => i.value);
+
 /** Restate the selection as "what this run will actually do". */
 function updateRunScope() {
   const out = $("#run-scope");
   if (!out) return;
   const phases = selectedPhases();
-  const models = MODELS.gguf.length;
+  const families = (MODELS && MODELS.families) || [];
+  const chosen = families.length > 1 ? new Set(selectedFamilies()) : null;
+  const models = chosen
+    ? MODELS.gguf.filter((g) => chosen.has(g.family)).length
+    : MODELS.gguf.length;
+
   if (!phases.length) {
     out.textContent = "Select at least one measurement.";
     out.classList.add("is-warn");
+  } else if (!models) {
+    out.textContent = "Select at least one model.";
+    out.classList.add("is-warn");
   } else {
     const slow = phases.filter((p) => STATUS?.defaults.phase_metrics[p]?.cost === "slow");
-    out.textContent =
-      `${models} model${models === 1 ? "" : "s"} × ${phases.length} measurement` +
+    const scope = chosen && chosen.size < families.length
+      ? `${chosen.size} of ${families.length} models · ` : "";
+    out.textContent = scope +
+      `${models} variant${models === 1 ? "" : "s"} × ${phases.length} measurement` +
       `${phases.length === 1 ? "" : "s"} = ${models * phases.length} steps` +
       (slow.length ? ` · includes ${slow.length} slow eval${slow.length === 1 ? "" : "s"}` : "");
     out.classList.remove("is-warn");
@@ -412,6 +470,7 @@ function visibleRows() {
 
 /** Re-render everything the filter row scopes. */
 function renderResults() {
+  renderRunHeader();
   renderVariantFilter();
   renderStatTiles();
   renderCharts();
@@ -427,9 +486,10 @@ function renderResults() {
         STATUS.defaults.phase_metrics[phase].fields.every(
           (field) => SUMMARY.rows.every((row) => !isNum(row[field]))))
     : [];
+  const family = SUMMARY.provenance?.family;
   meta.textContent =
-    `${SUMMARY.rows.length} variant(s) from ${SUMMARY.name}. ` +
-    "F16 is the baseline for every ratio and retention figure." +
+    `${SUMMARY.rows.length} variant(s) of ${family || SUMMARY.name}. ` +
+    "Ratios and retention are measured against this model's own full-precision baseline." +
     (missing.length
       ? ` This run skipped ${listPhrase(
           missing.map((p) => STATUS.defaults.phase_metrics[p].label.toLowerCase()))}.`
@@ -747,6 +807,100 @@ function renderCharts() {
   }
 }
 
+
+/* ---------- results: run header (provenance) ---------- */
+
+/** One labelled fact in the run header, skipped entirely when unknown. */
+function fact(label, value, opts = {}) {
+  if (value === null || value === undefined || value === "") return null;
+  return h("div", { class: "fact" },
+    h("span", { class: "fact-label" }, label),
+    h("span", { class: opts.mono ? "fact-value mono" : "fact-value" }, String(value)));
+}
+
+function renderRunHeader() {
+  const box = $("#run-header");
+  const p = SUMMARY && SUMMARY.provenance;
+
+  if (!SUMMARY) {
+    setChildren(box);
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+
+  if (!p) {
+    // Deliberately explicit: a summary with no provenance cannot be reproduced,
+    // and saying nothing would let it pass for one that can.
+    setChildren(box,
+      h("div", { class: "run-header-top" },
+        h("h2", {}, "Run provenance"),
+        h("span", { class: "smoke-badge muted" }, "not recorded")),
+      h("p", { class: "hint compact" },
+        `${SUMMARY.name} carries no provenance: the machine, backend, llama.cpp `
+        + "build and run parameters behind these numbers are unknown. Re-run "
+        + "`quantix run` to record them."));
+    return;
+  }
+
+  const machine = p.cpu_info && p.gpu_info && p.cpu_info.includes(p.gpu_info)
+    ? p.cpu_info
+    : [p.cpu_info, p.gpu_info].filter(Boolean).join(" / ");
+
+  const limited = p.limit !== null && p.limit !== undefined && p.limit !== "";
+  const title = h("div", { class: "run-header-top" },
+    h("h2", {}, p.family || (p.run_id ? `Run ${p.run_id}` : "Run provenance")),
+    ...(p.family && p.run_id ? [h("span", { class: "tag" }, `run ${p.run_id}`)] : []),
+    ...(p.label ? [h("span", { class: "tag" }, p.label)] : []),
+    ...(limited
+      ? [h("span", { class: "smoke-badge" }, `SMOKE TEST — evals capped at ${p.limit}`)]
+      : []));
+
+  const otherFamilies = Object.keys((p.params && p.params.families) || {})
+    .filter((f) => f !== p.family);
+
+  const facts = [
+    fact("Machine", machine),
+    fact("Backends", p.backends, { mono: true }),
+    fact("Cores / RAM", p.cpu_cores
+      ? `${p.cpu_cores}${p.ram_total_mb ? ` · ${(p.ram_total_mb / 1000).toFixed(1)} GB` : ""}`
+      : null),
+    fact("OS", p.os && p.arch ? `${p.os} ${p.arch}` : p.os),
+    fact("llama.cpp", p.llama_build_commit
+      ? `${p.llama_build_commit}${p.llama_build_number ? ` (build ${p.llama_build_number})` : ""}`
+      : null, { mono: true }),
+    fact("Quantix", p.quantix_version
+      ? `${p.quantix_version}${p.quantix_git_sha ? ` · ${p.quantix_git_sha}` : ""}`
+      : null, { mono: true }),
+    fact("Host id", p.host, { mono: true }),
+    fact("Started", p.started_at ? p.started_at.replace("T", " ").replace("+00:00", " UTC") : null),
+    // Say plainly that the run measured other models, so this table is not
+    // mistaken for the whole result.
+    fact("Also in this run", otherFamilies.length ? otherFamilies.join(", ") : null),
+  ].filter(Boolean);
+
+  const children = [title, h("div", { class: "fact-grid" }, ...facts)];
+
+  for (const check of p.checks || []) {
+    children.push(h("p", { class: `run-check is-${check.status}` },
+      h("strong", {}, check.status.toUpperCase()), " ", check.detail || check.name));
+  }
+
+  if (p.params && Object.keys(p.params).length) {
+    children.push(h("details", { class: "run-params" },
+      h("summary", {}, "Full run parameters"),
+      h("pre", { class: "mono" }, JSON.stringify(p.params, null, 2))));
+  }
+
+  if (p.source === "csv") {
+    children.push(h("p", { class: "hint compact" },
+      "Read from the CSV's own provenance columns; the JSON sidecar with the full "
+      + "parameter set is not alongside this file."));
+  }
+
+  setChildren(box, ...children);
+}
+
 /* ---------- results: table ---------- */
 
 function renderTable() {
@@ -758,7 +912,7 @@ function renderTable() {
   }
 
   const extras = Object.keys(rows[0]).filter(
-    (key) => !COLUMNS.some(([field]) => field === key));
+    (key) => !COLUMNS.some(([field]) => field === key) && !PROVENANCE_FIELDS.has(key));
   const columns = [...COLUMNS, ...extras.map((key) => [key, key, (v) => fmt(v, 2)])];
 
   const cell = (row, field, format, index) => {
@@ -872,23 +1026,74 @@ async function loadBenchmarks() {
 
 /* ---------- figures ---------- */
 
-let FIGURES = [];
+let FIGURES = [];        // flat, in group order; the viewer indexes into this
+let FIGURE_GROUPS = [];
+let FIGURE_GROUP = null; // name of the group currently shown
 
 async function loadFigures() {
-  const { figures } = await api("/api/figures");
-  FIGURES = figures;
-  const host = $("#figure-grid");
-  if (!figures.length) {
-    host.replaceChildren(h("div", { class: "card" }, h("div", { class: "empty" },
-      "No figures yet — load a summary CSV on the Results tab and choose Generate figures.")));
+  const payload = await api("/api/figures");
+  FIGURE_GROUPS = payload.groups || [];
+  FIGURES = payload.figures || [];
+
+  // Keep the reader where they were across a refresh; otherwise open on the
+  // comparison set, which is the reason a multi-model run was worth doing.
+  const names = FIGURE_GROUPS.map((g) => g.name);
+  if (!names.includes(FIGURE_GROUP)) {
+    const comparison = FIGURE_GROUPS.find((g) => g.kind === "comparison");
+    FIGURE_GROUP = comparison ? comparison.name : names[0] ?? null;
+  }
+  renderFigureGroups();
+  renderFigureGrid();
+}
+
+function renderFigureGroups() {
+  const host = $("#figure-groups");
+  // One group is just "the figures"; a chooser would only add a click.
+  if (FIGURE_GROUPS.length < 2) {
+    host.hidden = true;
+    setChildren(host);
     return;
   }
+  host.hidden = false;
+  setChildren(host, ...FIGURE_GROUPS.map((group) => h("button", {
+    class: `chip figure-chip${group.name === FIGURE_GROUP ? " is-active" : ""}`
+      + (group.kind === "comparison" ? " is-comparison" : ""),
+    onclick: () => {
+      FIGURE_GROUP = group.name;
+      renderFigureGroups();
+      renderFigureGrid();
+    },
+  }, `${group.label} (${group.figures.length})`)));
+}
+
+function renderFigureGrid() {
+  const host = $("#figure-grid");
+  const note = $("#figure-group-note");
+
+  if (!FIGURES.length) {
+    setChildren(note);
+    setChildren(host, h("div", { class: "card" }, h("div", { class: "empty" },
+      "No figures yet — run a measurement, then choose Generate figures on the Results tab.")));
+    return;
+  }
+
+  const group = FIGURE_GROUPS.find((g) => g.name === FIGURE_GROUP) || FIGURE_GROUPS[0];
+  note.textContent = group.kind === "comparison"
+    ? "Every model on shared axes. Ratios are taken against each model's own "
+      + "full-precision baseline, so the curves are comparable despite different absolute numbers."
+    : group.kind === "family"
+      ? `Quantization ladder for ${group.name}, measured against its own full-precision baseline.`
+      : "";
+
+  // The viewer walks the flat list, so each figure needs its index in it.
+  const indexOf = new Map(FIGURES.map((f, i) => [f.path, i]));
+
   // Cache-bust on mtime so regenerated figures actually reload.
-  host.replaceChildren(...figures.map((figure, i) => h("figure", { class: "figure" },
+  setChildren(host, ...group.figures.map((figure) => h("figure", { class: "figure" },
     h("button", {
       class: "figure-open",
       title: "Open full-screen",
-      onclick: () => openFigureViewer(i),
+      onclick: () => openFigureViewer(indexOf.get(figure.path) ?? 0),
     }, h("img", {
       src: `${figure.png}&v=${Math.round(figure.modified)}`,
       alt: figure.title,
@@ -1131,8 +1336,31 @@ function dockBody(job) {
   return parts;
 }
 
+/** Cell key for the live grid; families qualify it, since two models routinely
+ *  share a variant name. Mirrors _cell_key() on the server. */
+const cellKey = (family, variant) => (family ? `${family}/${variant}` : variant);
+
 function phaseGrid(job) {
   const phases = job.phases;
+  // Older runs (and the single-family case) report no families at all.
+  const families = job.families && job.families.length
+    ? job.families
+    : [{ family: null, variants: job.variants, baseline: job.baseline }];
+
+  const blocks = [];
+  for (const group of families) {
+    if (families.length > 1) {
+      blocks.push(h("div", { class: "phase-family" },
+        h("strong", { text: group.family }),
+        group.baseline ? h("span", { class: "phase-family-base",
+          text: `baseline ${group.baseline}` }) : null));
+    }
+    blocks.push(familyGrid(job, phases, group));
+  }
+  return h("div", { class: "phase-grids" }, ...blocks);
+}
+
+function familyGrid(job, phases, group) {
   const style = `--phases:${phases.length}`;
   const rows = [h("div", { class: "phase-row head", style },
     h("span", { text: "Model" }),
@@ -1141,15 +1369,16 @@ function phaseGrid(job) {
 
   // The pipeline walks models in filename order; show them in the canonical
   // precision ladder instead, so the grid matches the table and the figures.
-  for (const variant of orderVariants(job.variants)) {
+  for (const variant of orderVariants(group.variants)) {
+    const key = cellKey(group.family, variant);
     const cells = phases.map((phase) => {
-      const cell = (job.cells[variant] || {})[phase] || { status: "pending" };
+      const cell = (job.cells[key] || {})[phase] || { status: "pending" };
       const label = cell.status === "done" ? duration(cell.seconds)
         : cell.status === "running" ? "···" : "";
       return h("span", { class: `cell ${cell.status}`, text: label });
     });
     // Show the most recent finished phase's headline number for this model.
-    const done = phases.map((p) => (job.cells[variant] || {})[p]).filter((c) => c?.detail);
+    const done = phases.map((p) => (job.cells[key] || {})[p]).filter((c) => c?.detail);
     rows.push(h("div", { class: "phase-row", style },
       h("span", { class: "phase-variant", text: variant }),
       ...cells,
@@ -1161,9 +1390,12 @@ function phaseGrid(job) {
 
 function resultBanner(job) {
   const result = job.result;
-  if (job.kind === "run" && typeof result === "string") {
+  if (job.kind === "run") {
+    const files = Array.isArray(result) ? result : [result];
     return h("div", { class: "dock-result" },
-      "Wrote ", h("code", { text: result }), " — open the Results tab.");
+      files.length > 1 ? `Wrote ${files.length} summaries: ` : "Wrote ",
+      ...files.map((f) => h("code", { text: String(f) })),
+      " — open the Results tab.");
   }
   if (job.kind === "plot") {
     return h("div", { class: "dock-result" },
@@ -1289,17 +1521,23 @@ function initActions() {
     const phases = selectedPhases();
     if (!phases.length) return toast("Select at least one measurement.", "error");
     const limit = parseInt($("#run-limit").value, 10);
+    const families = (MODELS.families || []).length > 1 ? selectedFamilies() : null;
+    if (families && !families.length) return toast("Select at least one model.", "error");
     startJob("/api/jobs/run", {
       latency_runs: parseInt($("#run-latency-runs").value, 10),
       limit: Number.isFinite(limit) ? limit : null,
       phases,
+      // Omitted entirely when every family is selected, so the job records
+      // "all models" rather than a list that happens to be complete today.
+      families: families && families.length < MODELS.families.length ? families : null,
     });
   });
 
   $("#plot-start").addEventListener("click", () => {
     const csv = $("#summary-select").value;
-    if (!csv) return toast("No summary CSV to plot.", "error");
-    startJob("/api/jobs/plot", { csv });
+    const run = SUMMARY?.provenance?.run_id ?? null;
+    if (!csv && run === null) return toast("Nothing to plot yet.", "error");
+    startJob("/api/jobs/plot", { csv, run });
   });
 
   $("#summary-select").addEventListener("change", (event) => loadSummary(event.target.value));

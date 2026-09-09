@@ -14,8 +14,8 @@ A summary written by a partial run (`quantix run --phases throughput`, say) has
 empty columns for the phases that were skipped; the figures that depend on them
 are skipped rather than drawn empty.
 
-Usage:
-    python -m quantix.plots [--csv PATH] [--outdir DIR]
+Figure definitions and the shared chart style. Orchestration -- which
+families to draw, and where -- lives in `render.py`.
 """
 
 import argparse
@@ -32,10 +32,12 @@ from matplotlib.patches import PathPatch, Rectangle
 from matplotlib.path import Path as MplPath
 from matplotlib.ticker import FuncFormatter
 
-from ..config import PROJECT_ROOT
+from ..config import DEFAULT_FIGURES_DIR, DEFAULT_PROCESSED_DIR
 
-DEFAULT_CSV = PROJECT_ROOT / "results" / "processed" / "summary.csv"
-DEFAULT_OUTDIR = PROJECT_ROOT / "results" / "figures"
+# Kept as aliases for callers that imported them from here; render.py owns
+# the defaults now, and both resolve against the working directory.
+DEFAULT_CSV = DEFAULT_PROCESSED_DIR / "summary.csv"
+DEFAULT_OUTDIR = DEFAULT_FIGURES_DIR
 
 # Mirrors quantix.config's display order: GGUFOutType.f16 followed by QuantType's
 # real types, from least to most aggressive quantization.
@@ -72,6 +74,7 @@ VARIANT_HUES = {
     "Q2_K":   "#4A3AA7",   # violet
 }
 FALLBACK_HUE = "#E34948"           # slot 8 (red), for a variant off the ladder
+ALERT = "#B3261E"                   # provenance warnings stamped on a figure
 
 # Diverging pair for the trade-off heatmap: warm/cool poles either side of a
 # neutral grey, so the midpoint reads as "no change from baseline".
@@ -151,11 +154,99 @@ def _standard_spines(ax, *, left: bool = True, bottom: bool = True) -> None:
             ax.spines[name].set_color(AXIS)
 
 
+# Provenance stamped on every figure, set by main() from the run that produced
+# the CSV. A figure gets screenshotted and pasted into a message with no
+# surrounding context, so it has to carry its own answer to "measured on what,
+# with which build, and was this a smoke test?".
+_PROVENANCE_NOTE = ""
+_LIMIT_NOTE = ""
+
+
 def _save(fig, outdir: Path, stem: str, footnote: str) -> None:
     fig.text(0.040, 0.048, footnote, ha="left", va="center", fontsize=7.2, color=INK_MUTED)
+    if _PROVENANCE_NOTE:
+        fig.text(0.040, 0.020, _PROVENANCE_NOTE, ha="left", va="center",
+                 fontsize=6.4, color=INK_MUTED)
+    if _LIMIT_NOTE:
+        # Deliberately loud: a figure drawn from a capped evaluation must not be
+        # mistaken for a full one.
+        fig.text(0.960, 0.020, _LIMIT_NOTE, ha="right", va="center",
+                 fontsize=6.8, color=ALERT, fontweight="bold")
     for ext in ("png", "pdf"):
         fig.savefig(outdir / f"{stem}.{ext}", facecolor=fig.get_facecolor())
     plt.close(fig)
+
+
+def _provenance_notes(csv_path: Path) -> tuple[str, str]:
+    """Build the provenance stamp for a CSV, from its sidecar or its own columns.
+
+    Prefers the JSON sidecar written alongside the CSV; falls back to the
+    provenance columns in the CSV itself, so a summary someone emailed on its
+    own still identifies itself. Returns ("", "") for a legacy CSV that carries
+    neither, rather than inventing anything.
+
+    Returns:
+        (provenance line, limit warning). Either may be empty.
+    """
+    from ..provenance import read_sidecar
+
+    fields = {}
+    sidecar = read_sidecar(csv_path)
+    if sidecar:
+        run = sidecar.get("run", {})
+        params = sidecar.get("params", {})
+        fields = {
+            "cpu_info": run.get("cpu_info"), "gpu_info": run.get("gpu_info"),
+            "backends": run.get("backends"), "commit": run.get("llama_build_commit"),
+            "date": (run.get("started_at") or "")[:10],
+            "version": run.get("quantix_version"), "limit": params.get("limit"),
+        }
+    else:
+        try:
+            with open(csv_path, newline="") as f:
+                first = next(csv.DictReader(f), {}) or {}
+        except OSError:
+            first = {}
+        fields = {
+            "cpu_info": first.get("cpu_info"), "gpu_info": first.get("gpu_info"),
+            "backends": first.get("backends"), "commit": first.get("llama_build_commit"),
+            "date": (first.get("run_started_at") or "")[:10],
+            "version": first.get("quantix_version"),
+            "limit": first.get("eval_limit") or None,
+        }
+
+    return _provenance_notes_from_fields(fields)
+
+
+def _provenance_notes_from_fields(fields: dict) -> tuple[str, str]:
+    """Format a provenance stamp from already-extracted fields.
+
+    Shared by the CSV reader above and by render.py, which has the run row from
+    the database and needs the identical stamp.
+    """
+    # llama-bench reports cpu_info as "Accelerate, Apple M5 Pro" and gpu_info as
+    # "Apple M5 Pro" on unified-memory Macs, so plain de-duplication would still
+    # print the chip twice.
+    cpu, gpu = fields.get("cpu_info"), fields.get("gpu_info")
+    if cpu and gpu and gpu in cpu:
+        machine = cpu
+    else:
+        machine = " / ".join(dict.fromkeys(part for part in (cpu, gpu) if part))
+    parts = []
+    if machine:
+        parts.append(machine + (f" ({fields['backends']})" if fields["backends"] else ""))
+    if fields.get("commit"):
+        parts.append(f"llama.cpp {fields['commit']}")
+    if fields.get("version"):
+        parts.append(f"quantix {fields['version']}")
+    if fields.get("date"):
+        parts.append(fields["date"])
+
+    limit_note = ""
+    if fields.get("limit") not in (None, "", "None"):
+        limit_note = f"SMOKE TEST — evals capped at {fields['limit']} example(s)"
+
+    return " · ".join(parts), limit_note
 
 
 def _units_per_point(fig, axes_rect: tuple, ax) -> tuple[float, float]:
@@ -757,33 +848,21 @@ FIGURES = [
 ]
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--csv", type=Path, default=DEFAULT_CSV,
-                        help="Summary CSV produced by `quantix run` (default: results/processed/summary.csv).")
-    parser.add_argument("--outdir", type=Path, default=DEFAULT_OUTDIR,
-                        help="Directory to write figures to (default: results/figures).")
-    args = parser.parse_args()
+def render_family(rows: list[dict], outdir: Path) -> list[str]:
+    """Draw the per-family figure set for one model's summary rows.
 
-    if not args.csv.exists():
-        raise SystemExit(f"{args.csv} not found. Run `quantix run` first to generate it.")
+    Args:
+        rows: Exported summary rows for a single family, any order.
+        outdir: Directory to write into; created if missing.
 
-    rows = _ordered_rows(_load_summary(args.csv))
-    if not rows:
-        raise SystemExit(f"{args.csv} has no rows.")
-
-    variants = [row["variant"] for row in rows]
-    colors = _variant_colors(variants)
-    print(f"Loaded {len(rows)} model variant(s) from {args.csv}: {', '.join(variants)}")
-
-    args.outdir.mkdir(parents=True, exist_ok=True)
+    Returns:
+        The stems written. A figure whose columns are all empty (a phase the
+        run skipped) is skipped rather than drawn blank.
+    """
+    ordered = _ordered_rows(rows)
+    colors = _variant_colors([row["variant"] for row in ordered])
+    outdir.mkdir(parents=True, exist_ok=True)
     set_chart_style()
-    drawn = [stem for stem in (make(rows, colors, args.outdir) for make in FIGURES) if stem]
-    skipped = len(FIGURES) - len(drawn)
-
-    note = f" ({skipped} skipped for want of data)" if skipped else ""
-    print(f"Saved {len(drawn)} figures (PNG + PDF) to {args.outdir}{note}")
+    return [stem for stem in (make(ordered, colors, outdir) for make in FIGURES) if stem]
 
 
-if __name__ == "__main__":
-    main()

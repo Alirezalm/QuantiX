@@ -16,6 +16,7 @@ from .config import (
     CONVERT_SCRIPT,
     DEFAULT_CTX_SIZE,
     DEFAULT_DB_PATH,
+    DEFAULT_FIGURES_DIR,
     DEFAULT_GEN_TOKENS,
     DEFAULT_GGUF_DIR,
     DEFAULT_HOST,
@@ -39,6 +40,7 @@ from .config import (
     model_variant,
     order_variants,
 )
+from .catalog import ModelFile, baseline_for, discover_models, group_by_family
 from .engine.hub import download_model
 from .engine.llamacpp import (
     benchmark_model,
@@ -49,7 +51,14 @@ from .engine.llamacpp import (
     serve_model,
 )
 from .errors import PipelineCancelled, QuantixError
-from .export import SUMMARY_CSV_FIELDS, export_run_csv, import_summary_csv
+from .export import (
+    SUMMARY_CSV_FIELDS,
+    TEXT_CSV_FIELDS,
+    export_all_families,
+    export_run_csv,
+    families_in_run,
+    import_summary_csv,
+)
 from .pipeline import (
     ALWAYS_MEASURED_FIELDS,
     PHASE_METRICS,
@@ -73,11 +82,13 @@ __all__ = [
     "__version__",
     # Configuration and vocabulary
     "BASE_OUTTYPES", "BENCH_BIN", "CONVERT_SCRIPT", "DEFAULT_CTX_SIZE", "DEFAULT_DB_PATH",
-    "DEFAULT_GEN_TOKENS", "DEFAULT_GGUF_DIR", "DEFAULT_HOST", "DEFAULT_MODELS_DIR",
+    "DEFAULT_FIGURES_DIR", "DEFAULT_GEN_TOKENS", "DEFAULT_GGUF_DIR", "DEFAULT_HOST", "DEFAULT_MODELS_DIR",
     "DEFAULT_NGL", "DEFAULT_PARALLEL", "DEFAULT_PORT", "DEFAULT_PROCESSED_DIR",
     "DEFAULT_PROMPT_SIZES", "DEFAULT_REPETITIONS", "DEFAULT_RESULTS_DIR", "GGUF_OUTTYPES",
     "LLAMA_CPP_DIR", "QUANTIZE_BIN", "QUANT_TYPES", "SERVER_BIN", "GGUFOutType", "QuantType",
     "is_base_gguf", "model_family", "model_variant", "order_variants",
+    # Model discovery
+    "ModelFile", "baseline_for", "discover_models", "group_by_family",
     # Engine
     "benchmark_model", "convert_to_gguf", "download_model", "quantize_model",
     "running_server", "serve_command", "serve_model",
@@ -85,7 +96,8 @@ __all__ = [
     "ALWAYS_MEASURED_FIELDS", "PHASE_METRICS", "RUN_PHASES", "CancelFn", "ProgressFn",
     "benchmark_all", "quantize_all", "resolve_phases", "run_all",
     # Storage and export
-    "SUMMARY_CSV_FIELDS", "export_run_csv", "import_summary_csv",
+    "SUMMARY_CSV_FIELDS", "TEXT_CSV_FIELDS", "export_all_families", "export_run_csv",
+    "families_in_run", "import_summary_csv",
     # Errors
     "PipelineCancelled", "QuantixError",
 ]

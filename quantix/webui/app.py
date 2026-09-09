@@ -30,6 +30,7 @@ import re
 import subprocess
 import threading
 import time
+from urllib.parse import quote
 from collections import deque
 from pathlib import Path
 from typing import Optional
@@ -39,6 +40,10 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 import quantix
+from quantix.db.store import Store
+from quantix.export import TEXT_CSV_FIELDS, families_in_run
+from quantix.plots.render import COMPARISON_DIRNAME
+from quantix.provenance import read_sidecar
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -133,6 +138,11 @@ def _snapshot() -> Optional[dict]:
     return job
 
 
+def _cell_key(family: Optional[str], variant: str) -> str:
+    """Key a progress-grid cell. Family-qualified unless there isn't one."""
+    return f"{family}/{variant}" if family else variant
+
+
 def _progress_sink(event: dict) -> None:
     """Fold one quantix progress event into the live job record."""
     with _LOCK:
@@ -141,28 +151,46 @@ def _progress_sink(event: dict) -> None:
         kind = event["event"]
 
         if kind == "pipeline_start":
+            # A run can span several model families, and two families routinely
+            # share a variant name (both have a Q4_K_M), so grid cells are keyed
+            # by family and variant together.
+            families = event.get("families") or [
+                {"family": None, "variants": event["variants"],
+                 "baseline": event.get("baseline")}
+            ]
+            _JOB["families"] = families
             _JOB["variants"] = event["variants"]
             _JOB["phases"] = event["phases"]
-            _JOB["total_units"] = len(event["variants"]) * len(event["phases"])
+            _JOB["total_units"] = (
+                sum(len(f["variants"]) for f in families) * len(event["phases"])
+            )
             _JOB["cells"] = {
-                v: {p: {"status": "pending"} for p in event["phases"]}
-                for v in event["variants"]
+                _cell_key(f["family"], variant): {
+                    p: {"status": "pending"} for p in event["phases"]
+                }
+                for f in families
+                for variant in f["variants"]
             }
-            _JOB["baseline"] = event["baseline"]
+            _JOB["baseline"] = event.get("baseline")
         elif kind == "phase_start":
-            _JOB["cells"][event["variant"]][event["phase"]] = {"status": "running"}
-            _JOB["current"] = {"variant": event["variant"], "phase": event["phase"]}
+            key = _cell_key(event.get("family"), event["variant"])
+            _JOB["cells"][key][event["phase"]] = {"status": "running"}
+            _JOB["current"] = {
+                "variant": event["variant"], "family": event.get("family"),
+                "phase": event["phase"],
+            }
         elif kind == "phase_done":
-            _JOB["cells"][event["variant"]][event["phase"]] = {
+            key = _cell_key(event.get("family"), event["variant"])
+            _JOB["cells"][key][event["phase"]] = {
                 "status": "done",
                 "seconds": event["seconds"],
                 "detail": event["detail"],
             }
             _JOB["completed_units"] += 1
-        elif kind == "model_done":
-            _JOB["rows"].append(event["row"])
         elif kind == "pipeline_done":
             _JOB["current"] = None
+            _JOB["run_id"] = event.get("run_id")
+            _JOB["result_families"] = event.get("families") or []
 
         # quantize_all / benchmark_all: a flat list of steps.
         elif kind == "start":
@@ -279,7 +307,8 @@ def _contained(path: Path, root: Path) -> Path:
 
 
 def _gguf_files() -> list[Path]:
-    return sorted(quantix.DEFAULT_GGUF_DIR.glob("*.gguf"))
+    """Every GGUF on disk, flat or nested, in family then ladder order."""
+    return [model.path for model in quantix.discover_models()]
 
 
 def _variant_sort_key(tag: str) -> tuple:
@@ -291,6 +320,19 @@ def _variant_sort_key(tag: str) -> tuple:
 # --------------------------------------------------------------------------
 # Environment / inventory
 # --------------------------------------------------------------------------
+
+@app.exception_handler(quantix.QuantixError)
+async def quantix_error_handler(request: Request, exc: quantix.QuantixError) -> JSONResponse:
+    """Report a QuantixError as the message it carries, not a bare 500.
+
+    The lower layers raise QuantixError for conditions the user can act on — a
+    llama.cpp binary that was never built, an argument combination that makes
+    no sense — and `cli.py` renders those as a one-line message. Without this,
+    the same condition reaches the browser as "Internal Server Error" with the
+    explanation stranded in the terminal.
+    """
+    return JSONResponse(status_code=400, content={"detail": str(exc)})
+
 
 @app.get("/api/status")
 def api_status() -> dict:
@@ -364,30 +406,43 @@ def api_models() -> dict:
                 "size_mb": sum(f.stat().st_size for f in weights) / 1_000_000,
             })
 
-    files = _gguf_files()
-    # Sizes are quoted against the base file of the same model, so a quantized
-    # file can show what it actually bought without the UI re-deriving it.
-    base_size = {
-        quantix.model_family(f): f.stat().st_size
-        for f in files if quantix.is_base_gguf(f)
+    models = quantix.discover_models()
+    grouped = quantix.group_by_family(models)
+
+    # Sizes are quoted against the baseline of the *same family*, so a
+    # quantized file shows what it actually bought and two models with a
+    # shared variant name are never compared to each other by accident.
+    baselines = {
+        family: quantix.baseline_for(members) for family, members in grouped.items()
     }
     gguf = []
-    for f in files:
-        model = quantix.model_family(f)
-        size = f.stat().st_size
-        base = base_size.get(model)
+    for model in models:
+        size = model.size_bytes
+        base = baselines.get(model.family)
+        base_size = base.size_bytes if base is not None else None
         gguf.append({
-            "name": f.name,
-            "path": str(f),
-            "variant": quantix.model_variant(f),
-            "model": model,
+            "name": model.path.name,
+            "path": str(model.path),
+            "variant": model.variant,
+            "model": model.family,
+            "family": model.family,
             "size_mb": size / 1_000_000,
             # Only a full-precision file may be quantized; see is_base_gguf.
-            "is_base": quantix.is_base_gguf(f),
-            "compression_ratio": (base / size) if base else None,
+            "is_base": model.is_base,
+            "is_baseline": base is not None and base.path == model.path,
+            "compression_ratio": (base_size / size) if base_size else None,
         })
-    gguf.sort(key=lambda g: (g["model"], _variant_sort_key(g["variant"])))
-    return {"hf": hf, "gguf": gguf}
+
+    families = [
+        {
+            "name": family,
+            "variants": [m.variant for m in members],
+            "baseline": baselines[family].variant if baselines[family] else None,
+            "total_mb": sum(m.size_bytes for m in members) / 1_000_000,
+        }
+        for family, members in grouped.items()
+    ]
+    return {"hf": hf, "gguf": gguf, "families": families}
 
 
 # --------------------------------------------------------------------------
@@ -525,39 +580,85 @@ async def job_run(request: Request) -> dict:
             )
     phases = [p for p in quantix.RUN_PHASES if requested is None or p in requested]
 
+    families = body.get("families") or None
+    known = list(quantix.group_by_family(quantix.discover_models()))
+    if families is not None:
+        unknown = [f for f in families if f not in known]
+        if unknown:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unknown model famil{'y' if len(unknown) == 1 else 'ies'}: "
+                       f"{', '.join(unknown)}.",
+            )
+
+    selected_count = (
+        len(files) if families is None
+        else sum(1 for m in quantix.discover_models() if m.family in set(families))
+    )
     label = "Full pipeline" if len(phases) == len(quantix.RUN_PHASES) else (
         ", ".join(quantix.PHASE_METRICS[p]["label"] for p in phases)
     )
+    # "variants" for the GGUF count and "models" for families: the run measures
+    # several quantizations of each model, and conflating the two reads as a
+    # contradiction ("2 models · 1 of 2 models").
+    noun = "variant" if len(known) > 1 else "model"
+    scope = "" if families is None or len(families) == len(known) else (
+        f" · {len(families)} of {len(known)} models"
+    )
     return _start_job(
-        "run", f"{label} · {len(files)} models", "grid",
+        "run",
+        f"{label} · {selected_count} {noun}{'' if selected_count == 1 else 's'}{scope}",
+        "grid",
         target=lambda p, c: quantix.run_all(
             latency_runs=latency_runs, limit=limit,
             outfile=Path(outfile) if outfile else None,
             phases=phases, on_progress=p, should_cancel=c,
+            families=families,
         ),
         limit=limit,
         latency_runs=latency_runs,
         selected_phases=phases,
+        selected_families=families or known,
     )
 
 
 @app.post("/api/jobs/plot")
 async def job_plot(request: Request) -> dict:
-    """Generate the figure set by running the quantix.plots module."""
-    body = await request.json()
-    csv_path = body.get("csv") or str(quantix.DEFAULT_PROCESSED_DIR / "summary.csv")
-    csv_file = _contained(Path(csv_path), quantix.DEFAULT_PROCESSED_DIR)
-    if not csv_file.is_file():
-        raise HTTPException(status_code=400, detail=f"{csv_path} not found.")
+    """Generate the figure set by running the quantix.plots module.
 
-    outdir = Path("results") / "figures"
+    Prefers a recorded run over a single CSV: a run knows every model family it
+    measured, so it produces the per-family sets *and* the cross-model
+    comparison figures. A CSV describes one family and can only produce one set.
+    """
+    body = await request.json()
+    outdir = quantix.DEFAULT_FIGURES_DIR
+
+    run_id = body.get("run")
+    if run_id is None and quantix.DEFAULT_DB_PATH.exists():
+        with Store.open(quantix.DEFAULT_DB_PATH) as store:
+            run_id = store.latest_run_id()
+
+    if run_id is not None:
+        command = ["--run", str(int(run_id)), "--db", str(quantix.DEFAULT_DB_PATH)]
+        with Store.open(quantix.DEFAULT_DB_PATH) as store:
+            families = families_in_run(store, int(run_id))
+        title = (
+            f"Plotting run {run_id} · {len(families)} model(s)" if families
+            else f"Plotting run {run_id}"
+        )
+    else:
+        csv_path = body.get("csv") or str(quantix.DEFAULT_PROCESSED_DIR / "summary.csv")
+        csv_file = _contained(Path(csv_path), quantix.DEFAULT_PROCESSED_DIR)
+        if not csv_file.is_file():
+            raise HTTPException(status_code=400, detail=f"{csv_path} not found.")
+        command = ["--csv", str(csv_file)]
+        title = f"Plotting figures from {csv_file.name}"
 
     def target(_p, _c):
         import sys
 
         result = subprocess.run(
-            [sys.executable, "-m", "quantix.plots",
-             "--csv", str(csv_file), "--outdir", str(outdir)],
+            [sys.executable, "-m", "quantix.plots", *command, "--outdir", str(outdir)],
             capture_output=True, text=True,
         )
         if result.returncode != 0:
@@ -565,9 +666,9 @@ async def job_plot(request: Request) -> dict:
                 (result.stderr or result.stdout or "figure generation failed").strip().splitlines()[-1]
             )
         print(result.stdout.strip())
-        return {"outdir": str(outdir)}
+        return {"outdir": str(outdir), "detail": result.stdout.strip().splitlines()[-1:]}
 
-    return _start_job("plot", f"Plotting figures from {csv_file.name}", "spinner", target=target)
+    return _start_job("plot", title, "spinner", target=target)
 
 
 @app.get("/api/job")
@@ -638,13 +739,122 @@ def api_summary(path: Optional[str] = None) -> dict:
 
     with open(target, newline="") as f:
         rows = list(csv.DictReader(f))
+
+    # Only the measurement columns are numeric. The provenance columns appended
+    # by `quantix run` are text (machine, backend, commit), so coercing every
+    # column would raise on them.
     for row in rows:
         for key, value in row.items():
-            if key != "variant":
+            if key in TEXT_CSV_FIELDS:
+                continue
+            try:
                 row[key] = float(value) if value not in (None, "") else None
+            except ValueError:
+                row[key] = None
     rows.sort(key=lambda r: _variant_sort_key(r.get("variant", "")))
     return {"path": str(target), "name": target.name, "rows": rows,
-            "fields": quantix.SUMMARY_CSV_FIELDS}
+            "fields": quantix.SUMMARY_CSV_FIELDS,
+            "provenance": _summary_provenance(target, rows)}
+
+
+def _summary_provenance(csv_path: Path, rows: list[dict]) -> Optional[dict]:
+    """Describe the run behind a summary CSV, for the UI's run header.
+
+    Prefers the JSON sidecar `quantix run` writes next to the CSV, which has
+    the full parameter set and the run's checks. Falls back to the provenance
+    columns carried in the CSV itself, so an uploaded summary still identifies
+    itself. Returns None for a legacy CSV that has neither -- the UI says so
+    rather than showing a header full of blanks.
+    """
+    sidecar = read_sidecar(csv_path)
+    if sidecar:
+        run = sidecar.get("run", {})
+        params = sidecar.get("params", {})
+        return {
+            "source": "sidecar",
+            "family": sidecar.get("family"),
+            "run_id": run.get("id"),
+            "started_at": run.get("started_at"),
+            "label": run.get("label"),
+            "status": run.get("status"),
+            "host": run.get("host"),
+            "cpu_info": run.get("cpu_info"),
+            "gpu_info": run.get("gpu_info"),
+            "backends": run.get("backends"),
+            "llama_build_commit": run.get("llama_build_commit"),
+            "llama_build_number": run.get("llama_build_number"),
+            "quantix_version": run.get("quantix_version"),
+            "quantix_git_sha": run.get("quantix_git_sha"),
+            "os": run.get("os"),
+            "arch": run.get("arch"),
+            "cpu_cores": run.get("cpu_cores"),
+            "ram_total_mb": run.get("ram_total_mb"),
+            "limit": params.get("limit"),
+            "params": params,
+            "checks": sidecar.get("checks", []),
+        }
+
+    first = rows[0] if rows else {}
+    if not first.get("llama_build_commit") and not first.get("host"):
+        return None
+    return {
+        "source": "csv",
+        # The flat format has no family column; the filename is the only hint.
+        "family": csv_path.stem,
+        # run_id and eval_limit come back from the CSV as floats, having gone
+        # through the numeric coercion above; render them as the counts they are.
+        "run_id": _as_int(first.get("run_id")),
+        "started_at": first.get("run_started_at"),
+        "host": first.get("host"),
+        "cpu_info": first.get("cpu_info"),
+        "gpu_info": first.get("gpu_info"),
+        "backends": first.get("backends"),
+        "llama_build_commit": first.get("llama_build_commit"),
+        "quantix_version": first.get("quantix_version"),
+        "limit": _as_int(first.get("eval_limit")),
+        "params": {},
+        "checks": [],
+    }
+
+
+def _as_int(value) -> Optional[int]:
+    """Render a whole-number CSV cell as an int, or None if it isn't one."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+@app.get("/api/runs")
+def api_runs(limit: int = 25) -> dict:
+    """Recorded runs, newest first, from the measurement database."""
+    if not quantix.DEFAULT_DB_PATH.exists():
+        return {"runs": [], "db": str(quantix.DEFAULT_DB_PATH), "exists": False}
+    with Store.open(quantix.DEFAULT_DB_PATH) as store:
+        runs = store.list_runs(limit=limit)
+    return {"runs": runs, "db": str(quantix.DEFAULT_DB_PATH), "exists": True}
+
+
+@app.get("/api/runs/{run_id}")
+def api_run(run_id: int) -> dict:
+    """One run's provenance, parameters, checks, and measurement summary."""
+    if not quantix.DEFAULT_DB_PATH.exists():
+        raise HTTPException(status_code=404, detail="No measurement database yet.")
+    with Store.open(quantix.DEFAULT_DB_PATH) as store:
+        run = store.get_run(run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail=f"No run {run_id}.")
+        measurements = store.measurements_for_run(run_id)
+        checks = store.checks_for_run(run_id)
+
+    return {
+        "run": run,
+        "params": json.loads(run["params_json"]) if run["params_json"] else {},
+        "checks": checks,
+        "families": sorted({m["family"] for m in measurements}),
+        "variants": sorted({m["variant"] for m in measurements}),
+        "measurement_count": len(measurements),
+    }
 
 
 @app.post("/api/summaries/upload")
@@ -800,28 +1010,76 @@ def api_benchmark_file(name: str) -> FileResponse:
 
 @app.get("/api/figures")
 def api_figures() -> dict:
-    directory = Path("results") / "figures"
-    if not directory.is_dir():
-        return {"figures": []}
-    figures = []
-    for png in sorted(directory.glob("*.png")):
-        pdf = png.with_suffix(".pdf")
-        figures.append({
-            "stem": png.stem,
-            # Underscored stems are the figure's identity on disk; the UI wants
-            # something readable ("fig01_model_size" -> "Model size").
-            "title": re.sub(r"^fig\d+_", "", png.stem).replace("_", " ").capitalize(),
-            "png": f"/api/figures/file?name={png.name}",
-            "pdf": f"/api/figures/file?name={pdf.name}" if pdf.exists() else None,
-            "modified": png.stat().st_mtime,
+    """Generated figures, grouped by the model family they describe.
+
+    A multi-family run writes `results/figures/<family>/` per model plus
+    `results/figures/_comparison/` for the cross-model set; a single-family run
+    writes flat into `results/figures`. Both shapes are reported the same way,
+    so the UI does not need to know which produced them.
+    """
+    root = quantix.DEFAULT_FIGURES_DIR
+    if not root.is_dir():
+        return {"figures": [], "groups": []}
+
+    groups: dict[str, list[dict]] = {}
+    for png in sorted(root.rglob("*.png")):
+        relative = png.relative_to(root)
+        group = relative.parent.as_posix() if relative.parent != Path(".") else ""
+        groups.setdefault(group, []).append(_figure_entry(png, relative))
+
+    ordered = []
+    for name in _figure_group_order(groups):
+        ordered.append({
+            "name": name,
+            "label": _figure_group_label(name),
+            "kind": _figure_group_kind(name),
+            "figures": groups[name],
         })
-    return {"figures": figures}
+
+    # Flat list kept so the full-screen viewer can index across every figure.
+    return {"figures": [f for g in ordered for f in g["figures"]], "groups": ordered}
+
+
+def _figure_entry(png: Path, relative: Path) -> dict:
+    pdf = png.with_suffix(".pdf")
+    return {
+        "stem": png.stem,
+        "path": relative.as_posix(),
+        # Underscored stems are the figure's identity on disk; the UI wants
+        # something readable ("fig01_model_size" -> "Model size").
+        "title": re.sub(r"^(fig|cross)\d+_", "", png.stem).replace("_", " ").capitalize(),
+        "png": f"/api/figures/file?name={quote(relative.as_posix())}",
+        "pdf": (f"/api/figures/file?name={quote(relative.with_suffix('.pdf').as_posix())}"
+                if pdf.exists() else None),
+        "modified": png.stat().st_mtime,
+    }
+
+
+def _figure_group_order(groups: dict) -> list[str]:
+    """Comparison first — it is the reason to look at a multi-model run at all."""
+    names = list(groups)
+    comparison = [n for n in names if n == COMPARISON_DIRNAME]
+    flat = [n for n in names if n == ""]
+    families = sorted(n for n in names if n not in {COMPARISON_DIRNAME, ""})
+    return comparison + flat + families
+
+
+def _figure_group_kind(name: str) -> str:
+    if name == COMPARISON_DIRNAME:
+        return "comparison"
+    return "all" if name == "" else "family"
+
+
+def _figure_group_label(name: str) -> str:
+    if name == COMPARISON_DIRNAME:
+        return "Model comparison"
+    return name or "All figures"
 
 
 @app.get("/api/figures/file")
 def api_figure_file(name: str) -> FileResponse:
-    target = _contained((Path("results") / "figures") / Path(name).name,
-                        Path("results") / "figures")
+    root = quantix.DEFAULT_FIGURES_DIR
+    target = _contained(root / name, root)
     if not target.is_file():
         raise HTTPException(status_code=404, detail="Not found.")
     media = "application/pdf" if target.suffix == ".pdf" else "image/png"

@@ -19,6 +19,9 @@ DEFAULT_RESULTS_DIR = Path("results/raw")
 # Default root for the summary CSV produced by `run`.
 DEFAULT_PROCESSED_DIR = Path("results/processed")
 
+# Default root for generated figures.
+DEFAULT_FIGURES_DIR = Path("results/figures")
+
 # llama.cpp is cloned and built into the project root (see README). Anchored
 # to this file's own location rather than the caller's cwd, so these resolve
 # correctly regardless of where quantix is invoked from. Note this makes the

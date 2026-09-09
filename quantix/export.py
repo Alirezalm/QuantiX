@@ -12,6 +12,7 @@ observed.
 """
 
 import csv
+import json
 from pathlib import Path
 from typing import Optional
 
@@ -53,6 +54,31 @@ _SCALAR_METRICS: dict[str, tuple[str, str, str]] = {
     "gsm8k_em": ("gsm8k", "gsm8k_em", "ratio"),
 }
 
+# Provenance columns appended after the legacy 15, so a CSV read out of context
+# still says what produced it.
+#
+# They go at the end, and not as a `#` comment header, because every consumer
+# (the figure code, the UI's upload path, any external tool) reads this file
+# with csv.DictReader -- which would treat a comment line as the header row and
+# read by name thereafter, so trailing columns are invisible to code that does
+# not ask for them. The full record goes in the JSON sidecar; see
+# provenance.write_sidecar.
+PROVENANCE_CSV_FIELDS = [
+    "run_id",
+    "run_started_at",
+    "host",
+    "cpu_info",
+    "gpu_info",
+    "backends",
+    "llama_build_commit",
+    "quantix_version",
+    "eval_limit",
+]
+
+# Provenance values are text; everything in SUMMARY_CSV_FIELDS except `variant`
+# is numeric. Readers use this to know which cells to coerce.
+TEXT_CSV_FIELDS = {"variant", *PROVENANCE_CSV_FIELDS} - {"run_id", "eval_limit"}
+
 # Columns computed on export rather than stored.
 _DERIVED_COLUMNS = ["size_mb", "compression_ratio", "mmlu_retention", "gsm8k_retention"]
 
@@ -76,6 +102,55 @@ def _retention(score: Optional[float], baseline: Optional[float]) -> Optional[fl
     if score is None or not baseline:
         return None
     return score / baseline
+
+
+def families_in_run(store: Store, run_id: int) -> list[str]:
+    """Return the model families a run measured, in alphabetical order."""
+    return sorted({m["family"] for m in store.measurements_for_run(run_id)})
+
+
+def export_all_families(store: Store, run_id: int, outdir: Path) -> dict[str, Path]:
+    """Export every family in a run to its own CSV under `outdir`.
+
+    Returns:
+        {family: path written}. A single-family run still gets a
+        family-named file here; `quantix run` is what keeps the
+        conventional summary.csv name for that case.
+
+    Raises:
+        QuantixError: If the run recorded no measurements. A cancelled or
+            failed run has no families, and looping zero times would report
+            success while writing nothing.
+    """
+    families = families_in_run(store, run_id)
+    if not families:
+        run = store.get_run(run_id) or {}
+        status = run.get("status", "unknown")
+        raise QuantixError(
+            f"Run {run_id} ({status}) has no measurements to export. "
+            "Pick a completed run — `quantix db runs` lists them."
+        )
+    return {
+        family: export_run_csv(store, run_id, outdir / f"{family}.csv", family=family)
+        for family in families
+    }
+
+
+def _provenance_columns(store: Store, run_id: int) -> dict:
+    """Return the per-row provenance cells for a run."""
+    run = store.get_run(run_id) or {}
+    params = json.loads(run["params_json"]) if run.get("params_json") else {}
+    return {
+        "run_id": run_id,
+        "run_started_at": run.get("started_at"),
+        "host": run.get("host"),
+        "cpu_info": run.get("cpu_info"),
+        "gpu_info": run.get("gpu_info"),
+        "backends": run.get("backends"),
+        "llama_build_commit": run.get("llama_build_commit"),
+        "quantix_version": run.get("quantix_version"),
+        "eval_limit": params.get("limit"),
+    }
 
 
 def rows_for_run(store: Store, run_id: int, family: Optional[str] = None) -> list[dict]:
@@ -115,13 +190,17 @@ def rows_for_run(store: Store, run_id: int, family: Optional[str] = None) -> lis
 
     scoped = [m for m in measurements if m["family"] == family]
 
+    prov = _provenance_columns(store, run_id)
+
     rows: dict[str, dict] = {}
     sizes: dict[str, int] = {}
     baseline_variant: Optional[str] = None
 
     for record in scoped:
         variant = record["variant"]
-        row = rows.setdefault(variant, {field: None for field in SUMMARY_CSV_FIELDS})
+        row = rows.setdefault(
+            variant, {field: None for field in SUMMARY_CSV_FIELDS} | dict(prov)
+        )
         row["variant"] = variant
         sizes[variant] = record["size_bytes"]
         if record["is_baseline"]:
@@ -188,7 +267,7 @@ def export_run_csv(
 
     outfile.parent.mkdir(parents=True, exist_ok=True)
     with open(outfile, "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=SUMMARY_CSV_FIELDS)
+        writer = csv.DictWriter(f, fieldnames=SUMMARY_CSV_FIELDS + PROVENANCE_CSV_FIELDS)
         writer.writeheader()
         writer.writerows(rows)
     return outfile

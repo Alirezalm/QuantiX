@@ -31,7 +31,13 @@ from .db.store import Store
 from .engine.hub import download_model
 from .engine.llamacpp import benchmark_model, convert_to_gguf, quantize_model, serve_model
 from .errors import QuantixError
-from .export import export_run_csv, import_summary_csv
+from .export import (
+    export_all_families,
+    export_run_csv,
+    families_in_run,
+    import_summary_csv,
+)
+from .provenance import write_sidecar
 from .pipeline import RUN_PHASES, benchmark_all, quantize_all, run_all
 
 app = typer.Typer(help="Quantix: download and quantize LLMs.")
@@ -88,6 +94,10 @@ def benchmark(
     all_models: bool = typer.Option(
         False, "--all", help="Benchmark every GGUF file in models/gguf instead of a single model."
     ),
+    family: Optional[List[str]] = typer.Option(
+        None, "--family", "-f",
+        help="With --all, restrict to these model families; repeat to pick several.",
+    ),
     prompt_sizes: str = typer.Option(
         ",".join(str(p) for p in DEFAULT_PROMPT_SIZES),
         "--prompt-sizes",
@@ -123,10 +133,15 @@ def benchmark(
             raise QuantixError(
                 "--outfile can't be used with --all, since it produces multiple files."
             )
-        benchmark_all(prompt_sizes=sizes, gen_tokens=gen_tokens, repetitions=repetitions, ngl=ngl)
+        benchmark_all(
+            prompt_sizes=sizes, gen_tokens=gen_tokens, repetitions=repetitions,
+            ngl=ngl, families=family or None,
+        )
     else:
         if model is None:
             raise QuantixError("MODEL is required unless --all is given.")
+        if family:
+            raise QuantixError("--family only applies with --all.")
         benchmark_model(
             model, prompt_sizes=sizes, gen_tokens=gen_tokens, repetitions=repetitions,
             ngl=ngl, outfile=outfile,
@@ -183,13 +198,40 @@ def run_command(
             f"Choices: {', '.join(RUN_PHASES)}. Default: all of them."
         ),
     ),
+    family: Optional[List[str]] = typer.Option(
+        None, "--family", "-f",
+        help="Model family to measure; repeat to pick several. Default: every family found.",
+    ),
+    variant: Optional[List[str]] = typer.Option(
+        None, "--variant",
+        help="Quantization type to measure (e.g. Q4_K_M); repeat to pick several.",
+    ),
+    label: Optional[str] = typer.Option(
+        None, "--label", help="Human name for this run, shown in `quantix db runs` and the UI."
+    ),
+    db: Path = typer.Option(
+        DEFAULT_DB_PATH, "--db", help="Measurement database to record this run in."
+    ),
 ):
     """Benchmark, latency-test, and evaluate every GGUF model, writing one summary CSV.
+
+    Every measurement is recorded in the database together with the machine,
+    backend, llama.cpp build and parameters that produced it; the CSVs are then
+    exported from those rows.
+
+    Models are grouped into families (one underlying model, several
+    quantizations). Each family is measured against its own full-precision
+    baseline and gets its own CSV, because ratios and retention only mean
+    something within a family.
 
     Pass --phase to measure only part of the set: the columns of a skipped
     phase are written empty, and the CSV keeps its full header either way.
     """
-    run_all(latency_runs=latency_runs, limit=limit, outfile=outfile, phases=phase or None)
+    run_all(
+        latency_runs=latency_runs, limit=limit, outfile=outfile,
+        phases=phase or None, db_path=db, label=label,
+        families=family or None, variants=variant or None,
+    )
 
 
 @app.command()
@@ -255,6 +297,12 @@ def download(
 
 db_app = typer.Typer(help="Inspect and export the measurement database.")
 app.add_typer(db_app, name="db")
+
+
+def _sole_family(store: Store, run_id: int) -> Optional[str]:
+    """The run's only family, or None when it covers several."""
+    families = families_in_run(store, run_id)
+    return families[0] if len(families) == 1 else None
 
 
 def _resolve_run(store: Store, run: Optional[int]) -> int:
@@ -351,13 +399,35 @@ def db_export(
         None, "--family",
         help="Model family to export. Required when a run covers more than one.",
     ),
+    all_families: bool = typer.Option(
+        False, "--all",
+        help="Export every family in the run to results/processed/<family>.csv.",
+    ),
 ):
-    """Export a run as a summary CSV in the legacy 15-column format."""
-    outfile = outfile or DEFAULT_PROCESSED_DIR / "summary.csv"
+    """Export a run as a summary CSV in the legacy 15-column format.
+
+    The flat format has no family column, so a run covering several families
+    is exported one file per family rather than interleaved.
+    """
     with Store.open(path) as store:
         run_id = _resolve_run(store, run)
-        written = export_run_csv(store, run_id, outfile, family=family)
-    console.success(f"Exported run {run_id} -> {written}")
+        run_row = store.get_run(run_id)
+        checks = store.checks_for_run(run_id)
+        if all_families:
+            if outfile is not None or family is not None:
+                raise QuantixError("--all can't be combined with --outfile or --family.")
+            written = export_all_families(store, run_id, DEFAULT_PROCESSED_DIR)
+            for name, target in written.items():
+                write_sidecar(target, run_row, checks, family=name)
+                console.success(f"Exported {name} -> {target}")
+            return
+        target = export_run_csv(
+            store, run_id, outfile or DEFAULT_PROCESSED_DIR / "summary.csv", family=family
+        )
+        # Same sidecar `quantix run` writes, so an exported CSV carries the full
+        # parameter set and checks rather than only its provenance columns.
+        write_sidecar(target, run_row, checks, family=family or _sole_family(store, run_id))
+    console.success(f"Exported run {run_id} -> {target}")
 
 
 @db_app.command("import")

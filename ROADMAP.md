@@ -98,9 +98,11 @@ quantix/
     latency.py       HTTP latency / memory
     quality.py       MMLU / GSM8K (+stderr)
     divergence.py    perplexity + KL-divergence                 [item 4]
+  catalog.py         GGUF discovery, grouped into model families          [item 5]
   plots/
-    style.py         shared Material-3 styling
-    figures.py       figure functions
+    figures.py       per-family figures and the shared Material-3 style
+    comparison.py    cross-family figures (several models on shared axes) [item 5]
+    render.py        chooses the source (run or CSV) and the output layout
   webui/
     app.py           FastAPI backend
     static/          frontend
@@ -227,19 +229,19 @@ byte-identical output to `main` at the end of this phase.
 
 ### Phase 1 — Item 1: Provenance
 
-- [ ] 1.1 `provenance.py`: capture host, OS + version, arch, CPU model + cores, RAM, Python version, `quantix.__version__`, and the quantix git SHA
-- [ ] 1.2 Capture llama.cpp identity — `build_commit` / `build_number`, `gpu_info`, `backends`, `cpu_info` — parsed from the llama-bench JSON, with `llama-bench --version` as fallback when no bench ran
-- [ ] 1.3 Persist the full parameter set to `runs.params_json`: prompt sizes, gen tokens, repetitions, ngl, ctx size, threads, batch/ubatch, flash-attn, **`--limit`**, latency runs, seed
-- [ ] 1.4 Record per-measurement parameters in `measurements.params_json` (D1) instead of encoding them in column names
-- [ ] 1.5 Raise a `run_checks` entry with status `warn` whenever `--limit` is set, so a smoke test is self-identifying in the data
-- [ ] 1.6 Extend `export.py` with provenance columns and a header comment block
-- [ ] 1.7 **UI**: run-header panel showing machine, backend, llama.cpp commit and full parameters; a prominent "SMOKE TEST — limited to N examples" badge on any limited run
-- [ ] 1.8 **Figures**: extend the existing `_save(..., footnote)` hook to stamp machine, backend, llama.cpp commit, date and `--limit` on every figure
+- [x] 1.1 `provenance.py`: capture host, OS + version, arch, CPU model + cores, RAM, Python version, `quantix.__version__`, and the quantix git SHA
+- [x] 1.2 Capture llama.cpp identity — `build_commit` / `build_number`, `gpu_info`, `backends`, `cpu_info` — parsed from the llama-bench JSON, with `llama-server --version` as fallback when no bench ran (llama-bench has no `--version`; llama-server reports the same `build N, commit SHA`)
+- [x] 1.3 Persist the full parameter set to `runs.params_json`: prompt sizes, gen tokens, repetitions, ngl, ctx size, **`--limit`**, latency runs, the latency prompt, and what llama-bench resolved for itself (threads, batch/ubatch, flash-attn, KV types) under `realized`. **No seed is recorded because none is set** — neither the llama-bench invocation nor the lm-eval calls pin one, so recording a seed would be fiction. Pinning one is step 3.8
+- [x] 1.4 Record per-measurement parameters in `measurements.params_json` (D1) instead of encoding them in column names
+- [x] 1.5 Raise a `run_checks` entry with status `warn` whenever `--limit` is set, so a smoke test is self-identifying in the data
+- [x] 1.6 Extend `export.py` with provenance columns, plus a JSON sidecar for the full record (a `#` comment header would break every `csv.DictReader` that consumes the file, so provenance is appended as trailing columns instead)
+- [x] 1.7 **UI**: run-header panel showing machine, backend, llama.cpp commit and full parameters; a prominent "SMOKE TEST — limited to N examples" badge on any limited run
+- [x] 1.8 **Figures**: extend the existing `_save(..., footnote)` hook to stamp machine, backend, llama.cpp commit, date and `--limit` on every figure
 
 ### Phase 2 — Item 2: Uncertainty
 
 - [ ] 2.1 `stats.py`: mean/stderr helpers, Student-t CI for small samples, Wilson interval for proportions, Welch's t-test, and a CI-overlap tie test
-- [ ] 2.2 Throughput — keep `stddev_ts`, `samples_ts` and `n`; persist samples to the `samples` table
+- [ ] 2.2 Throughput — persist `samples_ts` to the `samples` table (Phase 1 already stores `stddev_ts` and `n`, since storing a value while discarding the uncertainty the tool computed alongside it would have shipped a CLAUDE.md violation)
 - [ ] 2.3 Quality — capture `exact_match_stderr,get_response` from lm-eval and compute a Wilson interval from the example count
 - [ ] 2.4 Latency — bootstrap CIs for the median and p95, since those have no closed form
 - [ ] 2.5 Retention and compression ratio — propagate uncertainty through the division rather than reporting a bare quotient
@@ -256,8 +258,9 @@ byte-identical output to `main` at the end of this phase.
 - [ ] 3.5 `machine_idle` precheck — warn when load average or competing GPU processes suggest the machine is busy before measurement starts
 - [ ] 3.6 Interleave model ordering by default (`--order interleaved|sorted|random`) so thermal drift no longer correlates with quant name
 - [ ] 3.7 Optional inter-model cooldown (`--cooldown SECONDS`), recorded in run params
-- [ ] 3.8 **UI**: "Run health" panel listing every `run_checks` result with its status colour; a warning banner on results from a run that failed a check
-- [ ] 3.9 **Figures**: footnote any figure drawn from a run with a failed or warning check
+- [ ] 3.8 Pin and record a seed for every sampled measurement (nothing sets one today, so eval runs are not bit-reproducible; see 1.3)
+- [ ] 3.9 **UI**: "Run health" panel listing every `run_checks` result with its status colour; a warning banner on results from a run that failed a check
+- [ ] 3.10 **Figures**: footnote any figure drawn from a run with a failed or warning check
 
 ### Phase 4 — Item 4: Perplexity and KL-divergence
 
@@ -272,13 +275,29 @@ byte-identical output to `main` at the end of this phase.
 
 ### Phase 5 — Item 5: Multi-model
 
-- [ ] 5.1 Register model families from GGUF filenames (`_model_name` already strips the variant tag), supporting both flat and `models/gguf/<family>/` layouts
-- [ ] 5.2 Resolve the baseline **per family** rather than globally
-- [ ] 5.3 Pipeline iterates the (family × variant) matrix; `pipeline_start` publishes families so the UI can lay out before results land
-- [ ] 5.4 `--family` / `--variant` filters on `run`, `benchmark` and `export`
-- [ ] 5.5 Guard the interaction with Phase 4: KL-divergence is only meaningful within a family, so base logits are per family and never shared across them
-- [ ] 5.6 **UI**: family selector; progress grid scoped to one family at a time with a family switcher; results table grouped by family
-- [ ] 5.7 **Figures**: facet existing figures by family, and add a cross-family figure — quality retention vs parameter count — that makes the size-dependence of compression damage visible
+- [x] 5.1 Register model families from GGUF filenames (`_model_name` already strips the variant tag), supporting both flat and `models/gguf/<family>/` layouts
+- [x] 5.2 Resolve the baseline **per family** rather than globally
+- [x] 5.3 Pipeline iterates the (family × variant) matrix; `pipeline_start` publishes families so the UI can lay out before results land
+- [x] 5.4 `--family` / `--variant` filters on `run`, `--family` on `benchmark --all`, and `--family` / `--all` on `db export` (which now also writes the provenance sidecar)
+- [ ] 5.5 Guard the interaction with Phase 4: KL-divergence is only meaningful within a family, so base logits are per family and never shared across them. **Not yet applicable** — Phase 4 is not implemented, so there is nothing to guard; do this as part of 4.4 rather than ticking it here
+- [x] 5.6 **UI**: family selector; progress grid scoped to one family at a time with a family switcher; results table grouped by family
+- [x] 5.7 **Figures**: `results/figures/<family>/` per model plus `results/figures/_comparison/` for five cross-family figures — absolute decode throughput, decode speedup normalised to each model's own baseline, MMLU retention, peak memory, and a quality-vs-size frontier drawn across every model at once. A `python -m quantix.plots --run N` mode reads all families from the database; `--csv` still plots a single family
+
+### Phase 5 corrections made while implementing
+
+* Figure paths were **repo-anchored** (`PROJECT_ROOT / "results" / "figures"`) while
+  `quantix run` writes cwd-relative, a pre-existing mismatch that only stayed invisible
+  because both resolve the same way from the repo root. Both now use the relative
+  `DEFAULT_FIGURES_DIR` / `DEFAULT_PROCESSED_DIR`, so figures land beside the results
+  they describe wherever the command is run.
+* `--outfile` is refused for a multi-family run rather than silently writing one
+  family's rows, matching how `--outfile` already behaves with `--all` elsewhere.
+* `export_all_families` raises on a run with no measurements. A cancelled or failed
+  run has no families, so the loop ran zero times and reported success having
+  written nothing — `quantix db export --all` now names the run and its status.
+* The provenance sidecar records **which family** its CSV holds. The flat format has
+  no column for it and the filename is only a hint, so the UI would otherwise have to
+  guess what the table it is showing describes.
 
 ### Phase 6 — Documentation
 

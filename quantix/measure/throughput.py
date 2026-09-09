@@ -16,6 +16,42 @@ def _load_bench(bench_file: str) -> list[dict]:
     return json.loads(Path(bench_file).read_text())
 
 
+def parse_bench_file(bench_file: str) -> list[dict]:
+    """Read a llama-bench JSON file into one record per test.
+
+    llama-bench reports each test as `avg_ts` +/- `stddev_ts` over `samples_ts`
+    repetitions, alongside the build and device that produced them. The older
+    helpers below recompute throughput from `avg_ns`; this one keeps what the
+    tool actually measured, including the uncertainty, so none of it is thrown
+    away at the parse step.
+
+    Args:
+        bench_file: Path to a raw llama-bench JSON results file.
+
+    Returns:
+        One dict per test with `kind` ("prompt" or "generation"), `size` (the
+        n_prompt or n_gen it was run at), `throughput` and `stderr` in tok/s,
+        `n` repetitions, `samples`, and `raw` (the untouched record, which
+        carries the provenance fields).
+    """
+    records = []
+    for entry in _load_bench(bench_file):
+        is_prompt = entry["n_prompt"] > 0
+        samples = entry.get("samples_ts") or []
+        records.append({
+            "kind": "prompt" if is_prompt else "generation",
+            "size": entry["n_prompt"] if is_prompt else entry["n_gen"],
+            # avg_ts is llama-bench's own tokens/second; the legacy helpers
+            # below derive the same figure from avg_ns.
+            "throughput": entry.get("avg_ts"),
+            "stderr": entry.get("stddev_ts"),
+            "n": len(samples) or None,
+            "samples": samples,
+            "raw": entry,
+        })
+    return records
+
+
 def prompt_throughput(bench_file: str) -> dict[int, float]:
     """Compute prompt-processing throughput from a llama-bench JSON file.
 

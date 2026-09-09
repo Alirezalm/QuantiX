@@ -167,6 +167,34 @@ class Store:
             (status, finished_at or utcnow(), run_id),
         )
 
+    def update_run(self, run_id: int, **columns: Any) -> None:
+        """Fill in run columns that were not knowable when the run started.
+
+        GPU, backends and llama-bench's own CPU string only become available
+        once a benchmark has actually run, so the run row is created with what
+        the host can report and upgraded from the first bench JSON.
+
+        Raises:
+            ValueError: If a keyword isn't a column on `runs`.
+        """
+        if not columns:
+            return
+        unknown = set(columns) - self._column_names("runs")
+        if unknown:
+            raise ValueError(f"Unknown run column(s): {', '.join(sorted(unknown))}")
+        assignments = ", ".join(f"{name} = ?" for name in columns)
+        self.conn.execute(
+            f"UPDATE runs SET {assignments} WHERE id = ?",
+            (*columns.values(), run_id),
+        )
+
+    def set_run_params(self, run_id: int, params: dict) -> None:
+        """Replace a run's recorded parameters."""
+        self.conn.execute(
+            "UPDATE runs SET params_json = ? WHERE id = ?",
+            (json.dumps(params, sort_keys=True, default=str), run_id),
+        )
+
     def get_run(self, run_id: int) -> Optional[dict]:
         """Return one run as a dict, or None if there is no such run."""
         row = self.conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()

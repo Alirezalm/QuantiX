@@ -1,5 +1,5 @@
 """Entry point for `python -m quantix.plots`."""
 
-from .figures import main
+from .render import main
 
 main()
