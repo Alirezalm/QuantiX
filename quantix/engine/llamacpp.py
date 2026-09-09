@@ -23,6 +23,9 @@ from .. import console
 from ..config import (
     BENCH_BIN,
     CONVERT_SCRIPT,
+    DEFAULT_PPL_CHUNKS,
+    DEFAULT_PPL_CTX_SIZE,
+    DEFAULT_SEED,
     DEFAULT_CTX_SIZE,
     DEFAULT_GEN_TOKENS,
     DEFAULT_GGUF_DIR,
@@ -34,6 +37,7 @@ from ..config import (
     DEFAULT_REPETITIONS,
     DEFAULT_RESULTS_DIR,
     GGUF_OUTTYPES,
+    PERPLEXITY_BIN,
     QUANT_TYPES,
     QUANTIZE_BIN,
     SERVER_BIN,
@@ -236,6 +240,87 @@ def benchmark_model(
 
     console.success(f"Done: {outfile}")
     return outfile
+
+
+def perplexity(
+    model: Path,
+    corpus: Path,
+    logfile: Path,
+    *,
+    ctx_size: int = DEFAULT_PPL_CTX_SIZE,
+    chunks: int = DEFAULT_PPL_CHUNKS,
+    ngl: int = DEFAULT_NGL,
+    seed: int = DEFAULT_SEED,
+    logits_file: Optional[Path] = None,
+    compare_to_logits: bool = False,
+) -> str:
+    """Score `model` on `corpus` with llama-perplexity, in one of three modes.
+
+    The single flag `--kl-divergence-base` both *writes* the logits file and
+    *reads* it; `--kl-divergence` is what switches it from writing to reading.
+    So the three modes are:
+
+    * plain perplexity — neither argument;
+    * save base logits — `logits_file` only, which also reports the base
+      model's own perplexity;
+    * compare — `logits_file` plus `compare_to_logits`, which reports the KL
+      divergence of this model against those logits.
+
+    llama-perplexity splits its output across both streams: the running
+    per-chunk table and the statistics block go to stdout, while
+    "Final estimate: PPL = ..." goes to stderr. Both are captured to `logfile`
+    and returned, so a parser never has to guess which stream a number was on.
+
+    Args:
+        model: GGUF to score.
+        corpus: Plain-text calibration file.
+        logfile: Where to write the combined output; parents are created.
+        ctx_size: Tokens per chunk (-c).
+        chunks: How many chunks to score (--chunks).
+        ngl: Layers to offload to the GPU.
+        seed: RNG seed, pinned so a re-run is comparable.
+        logits_file: Path for `--kl-divergence-base`.
+        compare_to_logits: Add `--kl-divergence`, reading `logits_file`.
+
+    Returns:
+        The combined stdout+stderr text.
+
+    Raises:
+        QuantixError: If llama-perplexity hasn't been built, the corpus is
+            missing, or the run fails.
+    """
+    _require(PERPLEXITY_BIN, "Build llama.cpp first (see README).")
+    if not corpus.is_file():
+        raise QuantixError(f"Calibration corpus {corpus} not found.")
+    if compare_to_logits and logits_file is None:
+        raise QuantixError("compare_to_logits needs a logits_file to read.")
+
+    command = [
+        str(PERPLEXITY_BIN),
+        "-m", str(model),
+        "-f", str(corpus),
+        "-c", str(ctx_size),
+        "--chunks", str(chunks),
+        "-ngl", str(ngl),
+        "-s", str(seed),
+    ]
+    if logits_file is not None:
+        logits_file.parent.mkdir(parents=True, exist_ok=True)
+        command += ["--kl-divergence-base", str(logits_file)]
+    if compare_to_logits:
+        command.append("--kl-divergence")
+
+    logfile.parent.mkdir(parents=True, exist_ok=True)
+    result = subprocess.run(command, capture_output=True, text=True)
+    output = f"{result.stdout}\n{result.stderr}"
+    logfile.write_text(output)
+
+    if result.returncode != 0:
+        raise QuantixError(
+            f"Perplexity run failed (exit code {result.returncode}). See {logfile}.",
+            exit_code=result.returncode,
+        )
+    return output
 
 
 def serve_command(

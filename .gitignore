@@ -70,3 +70,8 @@ dmypy.json
 
 # OS
 .DS_Store
+
+# User-supplied calibration corpora for perplexity/KL-divergence. Kept out of
+# git because they are large and are inputs rather than source; force-add a
+# small one if you want it versioned with the project.
+data/

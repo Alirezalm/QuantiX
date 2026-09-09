@@ -22,6 +22,17 @@ DEFAULT_PROCESSED_DIR = Path("results/processed")
 # Default root for generated figures.
 DEFAULT_FIGURES_DIR = Path("results/figures")
 
+# Calibration text for perplexity and KL-divergence. Not shipped: perplexity is
+# only comparable between models scored on the *same* corpus, so the corpus is
+# an input the user chooses and Quantix records, rather than something invented
+# here. See the README for what to point this at.
+DEFAULT_CORPUS_PATH = Path("data/calibration.txt")
+
+# Saved base logits live here while a family is being measured. They are large
+# — roughly 60 MB per chunk for a 128k-vocabulary model — so they are deleted
+# once the family's variants have been scored against them.
+DEFAULT_LOGITS_DIR = Path("results/logits")
+
 # llama.cpp is cloned and built into the project root (see README). Anchored
 # to this file's own location rather than the caller's cwd, so these resolve
 # correctly regardless of where quantix is invoked from. Note this makes the
@@ -31,6 +42,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 LLAMA_CPP_DIR = PROJECT_ROOT / "llama.cpp"
 CONVERT_SCRIPT = LLAMA_CPP_DIR / "convert_hf_to_gguf.py"
 QUANTIZE_BIN = LLAMA_CPP_DIR / "build/bin/llama-quantize"
+PERPLEXITY_BIN = LLAMA_CPP_DIR / "build/bin/llama-perplexity"
 BENCH_BIN = LLAMA_CPP_DIR / "build/bin/llama-bench"
 SERVER_BIN = LLAMA_CPP_DIR / "build/bin/llama-server"
 
@@ -43,6 +55,16 @@ DEFAULT_PROMPT_SIZES = [128, 512, 2048]
 DEFAULT_GEN_TOKENS = 128
 DEFAULT_REPETITIONS = 10
 DEFAULT_NGL = 99
+
+# llama-perplexity defaults. The context size is llama.cpp's own default for
+# perplexity work; chunks is kept modest because each one costs both time and
+# ~60 MB of saved logits during a KL-divergence run.
+DEFAULT_PPL_CTX_SIZE = 512
+DEFAULT_PPL_CHUNKS = 32
+
+# Fixed so a re-run of the same corpus and model is comparable. llama-perplexity
+# is deterministic given its inputs, but pinning the seed removes the question.
+DEFAULT_SEED = 1234
 
 # llama-server defaults, matching the project's standard serve invocation.
 DEFAULT_HOST = "127.0.0.1"

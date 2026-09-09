@@ -12,6 +12,7 @@ from importlib.metadata import PackageNotFoundError, version as _package_version
 
 from .config import (
     BASE_OUTTYPES,
+    DEFAULT_CORPUS_PATH,
     BENCH_BIN,
     CONVERT_SCRIPT,
     DEFAULT_CTX_SIZE,
@@ -20,10 +21,13 @@ from .config import (
     DEFAULT_GEN_TOKENS,
     DEFAULT_GGUF_DIR,
     DEFAULT_HOST,
+    DEFAULT_LOGITS_DIR,
     DEFAULT_MODELS_DIR,
     DEFAULT_NGL,
     DEFAULT_PARALLEL,
     DEFAULT_PORT,
+    DEFAULT_PPL_CHUNKS,
+    DEFAULT_PPL_CTX_SIZE,
     DEFAULT_PROCESSED_DIR,
     DEFAULT_PROMPT_SIZES,
     DEFAULT_REPETITIONS,
@@ -61,12 +65,15 @@ from .export import (
 )
 from .pipeline import (
     ALWAYS_MEASURED_FIELDS,
+    CORPUS_PHASES,
     PHASE_METRICS,
     RUN_PHASES,
     CancelFn,
+    CorpusSpec,
     ProgressFn,
     benchmark_all,
     quantize_all,
+    load_corpus,
     resolve_phases,
     run_all,
 )
@@ -81,10 +88,11 @@ except PackageNotFoundError:
 __all__ = [
     "__version__",
     # Configuration and vocabulary
-    "BASE_OUTTYPES", "BENCH_BIN", "CONVERT_SCRIPT", "DEFAULT_CTX_SIZE", "DEFAULT_DB_PATH",
+    "BASE_OUTTYPES", "BENCH_BIN", "CONVERT_SCRIPT", "DEFAULT_CORPUS_PATH", "DEFAULT_CTX_SIZE",
+    "DEFAULT_DB_PATH", "DEFAULT_LOGITS_DIR",
     "DEFAULT_FIGURES_DIR", "DEFAULT_GEN_TOKENS", "DEFAULT_GGUF_DIR", "DEFAULT_HOST", "DEFAULT_MODELS_DIR",
     "DEFAULT_NGL", "DEFAULT_PARALLEL", "DEFAULT_PORT", "DEFAULT_PROCESSED_DIR",
-    "DEFAULT_PROMPT_SIZES", "DEFAULT_REPETITIONS", "DEFAULT_RESULTS_DIR", "GGUF_OUTTYPES",
+    "DEFAULT_PPL_CHUNKS", "DEFAULT_PPL_CTX_SIZE", "DEFAULT_PROMPT_SIZES", "DEFAULT_REPETITIONS", "DEFAULT_RESULTS_DIR", "GGUF_OUTTYPES",
     "LLAMA_CPP_DIR", "QUANTIZE_BIN", "QUANT_TYPES", "SERVER_BIN", "GGUFOutType", "QuantType",
     "is_base_gguf", "model_family", "model_variant", "order_variants",
     # Model discovery
@@ -93,7 +101,8 @@ __all__ = [
     "benchmark_model", "convert_to_gguf", "download_model", "quantize_model",
     "running_server", "serve_command", "serve_model",
     # Pipeline
-    "ALWAYS_MEASURED_FIELDS", "PHASE_METRICS", "RUN_PHASES", "CancelFn", "ProgressFn",
+    "ALWAYS_MEASURED_FIELDS", "CORPUS_PHASES", "PHASE_METRICS", "RUN_PHASES",
+    "CancelFn", "CorpusSpec", "ProgressFn", "load_corpus",
     "benchmark_all", "quantize_all", "resolve_phases", "run_all",
     # Storage and export
     "SUMMARY_CSV_FIELDS", "TEXT_CSV_FIELDS", "export_all_families", "export_run_csv",

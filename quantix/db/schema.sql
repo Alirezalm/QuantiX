@@ -67,7 +67,7 @@ CREATE TABLE measurements (
     unit        TEXT,
     params_json TEXT,                           -- e.g. {"n_prompt": 512}
     measured_at TEXT    NOT NULL,
-    seq         INTEGER                         -- position within the run, for drift analysis
+    seq         INTEGER                         -- position within the run
 );
 
 CREATE INDEX ix_measurements_run    ON measurements (run_id);
@@ -96,7 +96,7 @@ CREATE INDEX ix_system_samples_run ON system_samples (run_id);
 CREATE TABLE run_checks (
     id     INTEGER PRIMARY KEY,
     run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
-    name   TEXT    NOT NULL,                    -- baseline_drift|machine_idle|eval_limit
+    name   TEXT    NOT NULL,                    -- corpus|eval_limit|provenance
     status TEXT    NOT NULL,                    -- pass|warn|fail
     detail TEXT
 );

@@ -23,6 +23,7 @@
   <button class="tab is-active" role="tab" data-tab="models">Models</button>
   <button class="tab" role="tab" data-tab="measure">Measure</button>
   <button class="tab" role="tab" data-tab="results">Results</button>
+  <button class="tab" role="tab" data-tab="runs">Runs</button>
   <button class="tab" role="tab" data-tab="figures">Figures</button>
   <button class="tab" role="tab" data-tab="serve">Serve</button>
 </nav>
@@ -112,12 +113,43 @@
           <span>Eval limit <em>blank = full</em></span>
           <input id="run-limit" type="number" min="1" placeholder="full dataset">
         </label>
+        <label class="field">
+          <span>PPL chunks <em>~60 MB logits each</em></span>
+          <input id="run-ppl-chunks" type="number" min="1" value="32">
+        </label>
+        <label class="field">
+          <span>PPL context <em>tokens/chunk</em></span>
+          <input id="run-ppl-ctx" type="number" min="64" value="512">
+        </label>
         <div class="field grow">
           <span>Estimated scope</span>
           <output id="run-scope" class="scope"></output>
         </div>
         <button class="btn filled" id="run-start">Start run</button>
       </div>
+      <div class="row">
+        <label class="field grow">
+          <span>Calibration corpus <em>perplexity &amp; KL divergence</em></span>
+          <input id="run-corpus" type="text" placeholder="data/calibration.txt">
+        </label>
+        <label class="field grow">
+          <span>Run label <em>optional</em></span>
+          <input id="run-label" type="text" placeholder="e.g. before kernel upgrade">
+        </label>
+      </div>
+      <div class="row filter-row">
+        <div class="field grow">
+          <span>Variants <em>click to exclude</em></span>
+          <div id="run-variant-filter" class="variant-filter"></div>
+        </div>
+      </div>
+
+      <p class="hint compact">
+        Perplexity and KL divergence score every variant on a fixed calibration
+        corpus at <code>data/calibration.txt</code>. Without one those two
+        measurements are unavailable — the numbers only compare between models
+        scored on the same text, so Quantix will not substitute its own.
+      </p>
       <p class="warn" id="run-warning"></p>
     </div>
 
@@ -247,6 +279,34 @@
   <!-- ================================================================== -->
   <!-- Figures: the publication-quality matplotlib output.                 -->
   <!-- ================================================================== -->
+  <!-- ================================================================== -->
+  <!-- Runs: the measurement database. Every recorded run, what produced   -->
+  <!-- it, and what it measured.                                           -->
+  <!-- ================================================================== -->
+  <section class="panel" data-panel="runs">
+    <div class="card wide">
+      <h2>Recorded runs</h2>
+      <p class="hint">
+        Every measurement Quantix has taken, with the machine, backend, llama.cpp
+        build and parameters behind it. CSVs are exported from here — the database
+        is the source of truth, not the other way round.
+      </p>
+      <div class="row">
+        <button class="btn" id="runs-refresh">Refresh</button>
+        <label class="btn" for="runs-import-input">Import a summary CSV</label>
+        <input id="runs-import-input" type="file" accept=".csv" hidden>
+      </div>
+    </div>
+
+    <div class="card wide">
+      <div class="table-scroll">
+        <table id="runs-table" class="data"></table>
+      </div>
+    </div>
+
+    <div class="card wide run-detail" id="run-detail" hidden></div>
+  </section>
+
   <section class="panel" data-panel="figures">
     <div class="card wide">
       <h2>Publication figures</h2>

@@ -2,25 +2,32 @@
 
 This layer sequences measurements and reports progress. It never invokes a
 binary itself — that is `engine/`'s job — and it never formats a figure or a
-web response. Its output is a summary CSV today; from Phase 1 it also writes
-to the measurement database.
+web response. Every measurement it takes is written to the measurement
+database, and the summary CSVs are exported from those rows.
 """
 
+import hashlib
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional, Sequence
 
 from . import console, provenance
 from .config import (
+    DEFAULT_CORPUS_PATH,
     DEFAULT_CTX_SIZE,
     DEFAULT_DB_PATH,
     DEFAULT_GEN_TOKENS,
     DEFAULT_GGUF_DIR,
+    DEFAULT_LOGITS_DIR,
     DEFAULT_NGL,
+    DEFAULT_PPL_CHUNKS,
+    DEFAULT_PPL_CTX_SIZE,
     DEFAULT_PROCESSED_DIR,
     DEFAULT_PROMPT_SIZES,
     DEFAULT_RESULTS_DIR,
     DEFAULT_REPETITIONS,
+    DEFAULT_SEED,
     QUANT_TYPES,
     model_family,
     model_variant,
@@ -32,7 +39,7 @@ from .engine.llamacpp import benchmark_model, quantize_model
 from .errors import PipelineCancelled, QuantixError
 from .export import SUMMARY_CSV_FIELDS, export_run_csv, rows_for_run
 from .measure import latency as latency_measure
-from .measure import quality, size, throughput
+from .measure import divergence, quality, size, throughput
 
 # A progress sink: receives one structured event dict per pipeline milestone.
 # The CLI leaves it unset — its own console output *is* the progress display —
@@ -48,7 +55,9 @@ CancelFn = Optional[Callable[[], bool]]
 # The measurement phases `run_all` can put a model through, in run order.
 # Published in its pipeline_start event so a progress view can lay out a grid
 # before any results land.
-RUN_PHASES = ["throughput", "latency", "mmlu", "gsm8k"]
+# Ordered cheapest first, so a run that is going to fail does so early and a
+# cancelled one leaves the most useful partial result.
+RUN_PHASES = ["throughput", "latency", "perplexity", "kld", "mmlu", "gsm8k"]
 
 # What each phase costs and which summary columns it fills. Callers that let a
 # user pick phases (the web UI) render this directly, and run_all uses `fields`
@@ -68,6 +77,23 @@ PHASE_METRICS = {
         "metrics": ["TTFT p50", "TTFT p95", "E2E p50", "peak RSS"],
         "fields": ["ttft_median_ms", "ttft_p95_ms", "e2e_median_ms", "peak_rss_mb"],
         "cost": "fast",
+    },
+    "perplexity": {
+        "label": "Perplexity",
+        "summary": "Loss on a fixed calibration corpus — the standard measure of "
+                   "what quantization costs, and far more sensitive than a task score.",
+        "metrics": ["PPL"],
+        "fields": ["ppl"],
+        "cost": "medium",
+    },
+    "kld": {
+        "label": "KL divergence",
+        "summary": "How far each variant's output distribution moved from its own "
+                   "full-precision baseline, token by token over the same corpus.",
+        "metrics": ["mean KLD", "median KLD", "99% KLD", "top-1 agreement"],
+        "fields": ["ppl_ratio", "kld_mean", "kld_median", "kld_p90", "kld_p95",
+                   "kld_p99", "kld_max", "top1_agreement", "delta_p_rms"],
+        "cost": "medium",
     },
     "mmlu": {
         "label": "MMLU accuracy",
@@ -227,6 +253,94 @@ def benchmark_all(
     return outfiles
 
 
+# Phases that cannot run without a calibration corpus.
+CORPUS_PHASES = ("perplexity", "kld")
+
+
+@dataclass
+class CorpusSpec:
+    """The calibration text a perplexity or KLD run is scored against.
+
+    Recorded in full because perplexity is only comparable between models
+    measured on the *same* text: two runs with different corpora produce
+    numbers that look alike and mean different things.
+    """
+
+    path: Path
+    size_bytes: int
+    sha256: str
+    ctx_size: int = DEFAULT_PPL_CTX_SIZE
+    chunks: int = DEFAULT_PPL_CHUNKS
+    seed: int = DEFAULT_SEED
+
+    def as_params(self) -> dict:
+        return {
+            "path": str(self.path),
+            "bytes": self.size_bytes,
+            "sha256": self.sha256,
+            "ctx_size": self.ctx_size,
+            "chunks": self.chunks,
+            "seed": self.seed,
+        }
+
+
+def load_corpus(
+    path: Path,
+    ctx_size: int = DEFAULT_PPL_CTX_SIZE,
+    chunks: int = DEFAULT_PPL_CHUNKS,
+    seed: int = DEFAULT_SEED,
+) -> CorpusSpec:
+    """Read a calibration corpus and fingerprint it.
+
+    Raises:
+        QuantixError: If the file is missing or empty.
+    """
+    if not path.is_file():
+        raise QuantixError(
+            f"Calibration corpus {path} not found. Perplexity and KL-divergence "
+            "score a model against a fixed body of text, and the numbers only "
+            "compare across models measured on the same one — so Quantix does not "
+            "invent it. Point --corpus at any plain-text file (the wikitext-2 raw "
+            "test set is the usual choice), or drop one at "
+            f"{DEFAULT_CORPUS_PATH}."
+        )
+    data = path.read_bytes()
+    if not data.strip():
+        raise QuantixError(f"Calibration corpus {path} is empty.")
+    return CorpusSpec(
+        path=path,
+        size_bytes=len(data),
+        sha256=hashlib.sha256(data).hexdigest(),
+        ctx_size=ctx_size,
+        chunks=chunks,
+        seed=seed,
+    )
+
+
+@dataclass
+class KldContext:
+    """Saved baseline logits that one family's variants are compared against.
+
+    Scoped to a single family by construction. A KL divergence is only
+    meaningful against the *same model's* full-precision distribution, so these
+    logits are never shared across families — a different family gets its own
+    file, generated from its own baseline.
+    """
+
+    family: str
+    baseline_variant: str
+    baseline_path: Path
+    logits_file: Path
+
+    def cleanup(self) -> None:
+        """Delete the logits file.
+
+        They are roughly 60 MB per chunk for a 128k-vocabulary model, so a
+        default run leaves several gigabytes behind if this is skipped.
+        """
+        self.logits_file.unlink(missing_ok=True)
+
+
 def _throughput_by_size(records: list[dict]) -> tuple[dict[int, float], dict[int, float]]:
     """Split parsed llama-bench records into prompt and generation throughput maps.
 
@@ -281,6 +395,51 @@ def _run_parameters(
         },
         "eval": {"limit": limit, "ctx_size": DEFAULT_CTX_SIZE, "ngl": DEFAULT_NGL},
     }
+
+
+def _resolve_corpus_phases(
+    selected: list[str],
+    *,
+    requested_explicitly: bool,
+    corpus: Path,
+    ctx_size: int,
+    chunks: int,
+) -> tuple[list[str], Optional[CorpusSpec], Optional[str]]:
+    """Decide whether the corpus-backed phases can run, and load the corpus.
+
+    A missing corpus is an error when the user asked for these phases by name,
+    and a skip-with-notice when they came from the default "measure everything"
+    — otherwise adding these phases would break every existing `quantix run`.
+
+    Selecting both `perplexity` and `kld` is redundant: a divergence pass
+    reports the variant's own perplexity in the same pass, and the baseline's
+    comes from generating its logits. The standalone phase is dropped so the
+    work is not done twice.
+
+    Returns:
+        (phases to run, the corpus if loaded, a note to print).
+    """
+    wanted = [p for p in CORPUS_PHASES if p in selected]
+    if not wanted:
+        return selected, None, None
+
+    try:
+        spec = load_corpus(corpus, ctx_size=ctx_size, chunks=chunks)
+    except QuantixError:
+        if requested_explicitly:
+            raise
+        remaining = [p for p in selected if p not in CORPUS_PHASES]
+        return remaining, None, (
+            f"No calibration corpus at {corpus}: skipping "
+            f"{' and '.join(wanted)}. Pass --corpus to measure them."
+        )
+
+    note = None
+    if "kld" in selected and "perplexity" in selected:
+        selected = [p for p in selected if p != "perplexity"]
+        note = ("Perplexity is measured as part of the KL-divergence pass; "
+                "skipping the separate perplexity run.")
+    return selected, spec, note
 
 
 def _select_families(
@@ -352,6 +511,9 @@ def run_all(
     label: Optional[str] = None,
     families: Optional[Sequence[str]] = None,
     variants: Optional[Sequence[str]] = None,
+    corpus: Optional[Path] = None,
+    ppl_chunks: int = DEFAULT_PPL_CHUNKS,
+    ppl_ctx_size: int = DEFAULT_PPL_CTX_SIZE,
 ) -> list[Path]:
     """Measure every variant of every model family, writing one CSV per family.
 
@@ -374,6 +536,10 @@ def run_all(
         label: Optional human name for this run.
         families: Restrict the run to these families. None means all of them.
         variants: Restrict the run to these quantization types (e.g. Q4_K_M).
+        corpus: Calibration text for the perplexity and KL-divergence phases.
+            Defaults to data/calibration.txt.
+        ppl_chunks: Chunks of the corpus to score.
+        ppl_ctx_size: Tokens per chunk.
 
     Returns:
         The CSV paths written, one per family, in family order.
@@ -384,6 +550,13 @@ def run_all(
         PipelineCancelled: If should_cancel asks the pipeline to stop.
     """
     selected = resolve_phases(phases)
+    selected, corpus_spec, corpus_note = _resolve_corpus_phases(
+        selected,
+        requested_explicitly=phases is not None,
+        corpus=corpus or DEFAULT_CORPUS_PATH,
+        ctx_size=ppl_ctx_size,
+        chunks=ppl_chunks,
+    )
 
     discovered = discover_models(DEFAULT_GGUF_DIR)
     if not discovered:
@@ -403,6 +576,13 @@ def run_all(
     for family, members in grouped.items():
         console.detail(
             f"     {family}: {len(members)} variant(s), baseline {baselines[family].variant}"
+        )
+    if corpus_note:
+        console.notice(corpus_note)
+    if corpus_spec is not None:
+        console.detail(
+            f"     corpus {corpus_spec.path} · {corpus_spec.chunks} chunks of "
+            f"{corpus_spec.ctx_size} tokens · sha256 {corpus_spec.sha256[:12]}"
         )
     if limit is not None and {"mmlu", "gsm8k"} & set(selected):
         console.notice(f"Quality evals capped at {limit} example(s)/subject (smoke-test mode).")
@@ -430,9 +610,21 @@ def run_all(
     )
 
     params = _run_parameters(selected, latency_runs, limit, grouped, baselines)
+    if corpus_spec is not None:
+        params["corpus"] = corpus_spec.as_params()
 
     with Store.open(db_path or DEFAULT_DB_PATH) as store:
         run_id = store.create_run(**environment.as_columns(), params=params, label=label)
+        if corpus_spec is not None:
+            # Perplexity is corpus-relative, so a reader comparing two runs has
+            # to be able to see whether they used the same text.
+            store.add_check(
+                run_id, "corpus", "pass",
+                f"Perplexity/KLD scored on {corpus_spec.path} "
+                f"({corpus_spec.chunks} chunks of {corpus_spec.ctx_size} tokens, "
+                f"sha256 {corpus_spec.sha256[:16]}). Only comparable with runs "
+                "using the same corpus.",
+            )
         if limit is not None and {"mmlu", "gsm8k"} & set(selected):
             store.add_check(
                 run_id, "eval_limit", "warn",
@@ -443,7 +635,7 @@ def run_all(
         try:
             _measure_families(
                 store, run_id, grouped, baselines, selected, latency_runs, limit,
-                params, on_progress, should_cancel,
+                params, on_progress, should_cancel, corpus_spec,
             )
         except PipelineCancelled:
             store.finish_run(run_id, "cancelled")
@@ -510,12 +702,19 @@ def _measure_families(
     params: dict,
     on_progress: ProgressFn,
     should_cancel: CancelFn,
+    corpus: Optional[CorpusSpec] = None,
 ) -> None:
     """Measure every variant of every family, writing each value as it lands.
 
     Families are measured one after another rather than interleaved: a run is
-    already ordered, and mixing families would make the eventual thermal-drift
-    analysis (Phase 3) harder to read, not easier.
+    already ordered, and mixing families would put a family's variants in
+    different thermal states from each other for no benefit.
+
+    When the KLD phase is selected, each family first has its baseline's logits
+    written to disk; every variant of that family is then compared against them
+    and the file is deleted before moving on. The logits are per family by
+    construction — a divergence against another model's distribution would be a
+    number with no meaning.
     """
     total = sum(len(members) for members in grouped.values())
     index = 0
@@ -523,12 +722,101 @@ def _measure_families(
 
     for family, members in grouped.items():
         baseline = baselines[family]
-        for model in members:
-            index += 1
-            _measure_one_model(
-                store, run_id, model, baseline, family, index, total, selected,
-                latency_runs, limit, params, state, on_progress, should_cancel,
+        kld = None
+        if "kld" in selected and corpus is not None:
+            kld = _prepare_family_logits(
+                store, run_id, family, baseline, members, corpus, state,
             )
+        try:
+            for model in members:
+                index += 1
+                _measure_one_model(
+                    store, run_id, model, baseline, family, index, total, selected,
+                    latency_runs, limit, params, state, on_progress, should_cancel,
+                    corpus, kld,
+                )
+        finally:
+            if kld is not None:
+                kld.cleanup()
+
+
+def _prepare_family_logits(
+    store: Store,
+    run_id: int,
+    family: str,
+    baseline: ModelFile,
+    members: Sequence[ModelFile],
+    corpus: CorpusSpec,
+    state: dict,
+) -> Optional[KldContext]:
+    """Write the family baseline's logits, and record its perplexity.
+
+    Returns None when the family has nothing to compare — a single-variant
+    family would pay for gigabytes of logits that no later pass reads.
+    """
+    if len(members) < 2:
+        console.detail(
+            f"     {family} has only {baseline.variant}; nothing to diverge from, "
+            "skipping logits"
+        )
+        return None
+
+    logits_file = DEFAULT_LOGITS_DIR / f"{family}.logits"
+    logfile = DEFAULT_RESULTS_DIR / f"{family}_{baseline.variant}_ppl.log"
+    console.step(f"  -> saving {family} baseline logits ({baseline.variant})...")
+    step_start = time.monotonic()
+
+    metrics = divergence.save_base_logits(
+        str(baseline.path), corpus.path, logits_file, logfile,
+        ctx_size=corpus.ctx_size, chunks=corpus.chunks, seed=corpus.seed,
+    )
+
+    model_id = store.upsert_model(
+        family=family, variant=baseline.variant, path=str(baseline.path),
+        size_bytes=baseline.size_bytes, is_baseline=True,
+    )
+    store.add_artifact(run_id, "ppl_log", str(logfile), model_id)
+    # The baseline's perplexity comes out of this pass whether or not the
+    # perplexity phase was selected. It was measured, so it is recorded.
+    _store_metrics(store, run_id, model_id, {"ppl": metrics.get("ppl")},
+                   phase="perplexity", state=state, corpus=corpus)
+
+    size_gb = logits_file.stat().st_size / 1e9 if logits_file.exists() else 0.0
+    console.detail(
+        f"     done in {time.monotonic() - step_start:.1f}s "
+        f"(baseline PPL {metrics['ppl'].value:.4f}, {size_gb:.1f} GB of logits)"
+        if metrics.get("ppl") else
+        f"     done in {time.monotonic() - step_start:.1f}s ({size_gb:.1f} GB of logits)"
+    )
+    return KldContext(
+        family=family, baseline_variant=baseline.variant,
+        baseline_path=baseline.path, logits_file=logits_file,
+    )
+
+
+def _store_metrics(
+    store: Store,
+    run_id: int,
+    model_id: int,
+    metrics: dict,
+    *,
+    phase: str,
+    state: dict,
+    corpus: CorpusSpec,
+) -> None:
+    """Write a parsed metric set, skipping anything the tool did not report."""
+    for name, metric in metrics.items():
+        if metric is None:
+            continue
+        state["seq"] += 1
+        store.add_measurement(
+            run_id=run_id, model_id=model_id, phase=phase, metric=name,
+            value=metric.value, stderr=metric.stderr, n=corpus.chunks,
+            unit=metric.unit,
+            params={"corpus_sha256": corpus.sha256, "chunks": corpus.chunks,
+                    "ctx_size": corpus.ctx_size},
+            seq=state["seq"],
+        )
 
 
 def _measure_one_model(
@@ -546,6 +834,8 @@ def _measure_one_model(
     state: dict,
     on_progress: ProgressFn,
     should_cancel: CancelFn,
+    corpus: Optional[CorpusSpec] = None,
+    kld: Optional[KldContext] = None,
 ) -> None:
     """Put one GGUF through the selected phases, recording every result.
 
@@ -655,6 +945,73 @@ def _measure_one_model(
         )
         _check_cancelled(should_cancel)
 
+    if "perplexity" in selected and corpus is not None:
+        console.step("  -> perplexity...")
+        _emit(on_progress, "phase_start", index=index, variant=variant,
+              family=family, phase="perplexity")
+        step_start = time.monotonic()
+        logfile = DEFAULT_RESULTS_DIR / f"{family}_{variant}_ppl.log"
+        metrics = divergence.measure_perplexity(
+            str(gguf_file), corpus.path, logfile,
+            ctx_size=corpus.ctx_size, chunks=corpus.chunks, seed=corpus.seed,
+        )
+        store.add_artifact(run_id, "ppl_log", str(logfile), model_id)
+        _store_metrics(store, run_id, model_id, metrics,
+                       phase="perplexity", state=state, corpus=corpus)
+        ppl = metrics.get("ppl")
+        detail = f"PPL {ppl.value:.4f} ± {ppl.stderr:.4f}" if ppl else "no estimate"
+        console.detail(f"     done in {time.monotonic() - step_start:.1f}s ({detail})")
+        _emit(on_progress, "phase_done", index=index, variant=variant, family=family,
+              phase="perplexity", seconds=time.monotonic() - step_start, detail=detail)
+        _check_cancelled(should_cancel)
+
+    if "kld" in selected and (corpus is None or kld is None):
+        _emit(on_progress, "phase_skipped", index=index, variant=variant,
+              family=family, phase="kld", detail="no baseline to compare against")
+
+    if "kld" in selected and corpus is not None and kld is not None:
+        is_baseline = gguf_file == kld.baseline_path
+        console.step(
+            "  -> KL divergence"
+            + (" (baseline: 0 by definition, skipped)" if is_baseline else
+               f" vs {kld.baseline_variant}...")
+        )
+        if is_baseline:
+            # The baseline's divergence from itself is zero by construction, so
+            # nothing is measured — but the grid cell has to resolve, or it
+            # reads as a step that hung.
+            _emit(on_progress, "phase_skipped", index=index, variant=variant,
+                  family=family, phase="kld", detail="baseline · 0 by definition")
+        else:
+            _emit(on_progress, "phase_start", index=index, variant=variant,
+                  family=family, phase="kld")
+            step_start = time.monotonic()
+            logfile = DEFAULT_RESULTS_DIR / f"{family}_{variant}_kld.log"
+            metrics = divergence.measure_divergence(
+                str(gguf_file), corpus.path, kld.logits_file, logfile,
+                ctx_size=corpus.ctx_size, chunks=corpus.chunks, seed=corpus.seed,
+            )
+            store.add_artifact(run_id, "kld_log", str(logfile), model_id)
+            # Perplexity falls out of the same pass, so it is stored under the
+            # phase it belongs to rather than being remeasured.
+            ppl = metrics.pop("ppl", None)
+            if ppl is not None:
+                _store_metrics(store, run_id, model_id, {"ppl": ppl},
+                               phase="perplexity", state=state, corpus=corpus)
+            _store_metrics(store, run_id, model_id, metrics,
+                           phase="kld", state=state, corpus=corpus)
+
+            mean = metrics.get("kld_mean")
+            top1 = metrics.get("top1_agreement")
+            detail = " · ".join(part for part in (
+                f"KLD {mean.value:.4f} ± {mean.stderr:.4f}" if mean else None,
+                f"top-1 {top1.value:.1%}" if top1 else None,
+            ) if part) or "no statistics"
+            console.detail(f"     done in {time.monotonic() - step_start:.1f}s ({detail})")
+            _emit(on_progress, "phase_done", index=index, variant=variant, family=family,
+                  phase="kld", seconds=time.monotonic() - step_start, detail=detail)
+            _check_cancelled(should_cancel)
+
     for phase, metric, measure_fn, noun in (
         ("mmlu", "mmlu_acc", quality.mmlu_accuracy, "accuracy"),
         ("gsm8k", "gsm8k_em", quality.gsm8k_accuracy, "exact match"),
@@ -693,21 +1050,40 @@ def _measure_one_model(
     )
 
 
+# Columns the end-of-run table can show, in order: (field, heading, width, format).
+# A column is printed only when some row has a value for it, so a run that
+# measured only divergence prints divergence rather than a grid of "n/a".
+_TABLE_COLUMNS = [
+    ("size_mb", "size (MB)", 10, ".1f"),
+    ("compression_ratio", "ratio", 7, ".2f"),
+    ("pp512_tps", "pp512", 9, ".1f"),
+    ("tg128_tps", "tg128", 9, ".1f"),
+    ("ttft_median_ms", "TTFT ms", 9, ".0f"),
+    ("ppl", "PPL", 9, ".3f"),
+    ("kld_mean", "mean KLD", 9, ".4f"),
+    ("top1_agreement", "top-1", 8, ".1%"),
+    ("mmlu_retention", "mmlu ret.", 10, ".1%"),
+    ("gsm8k_retention", "gsm8k ret.", 11, ".1%"),
+]
+
+
 def _print_summary_table(rows: dict, ordered_variants: Sequence[str]) -> None:
-    """Print the end-of-run comparison table."""
+    """Print the end-of-run comparison table over whatever was measured."""
+    columns = [
+        column for column in _TABLE_COLUMNS
+        if any(rows[v].get(column[0]) is not None for v in ordered_variants)
+    ]
 
     def cell(value: Optional[float], width: int, spec: str) -> str:
         """Right-align a measurement, or "n/a" when its phase didn't run."""
         return f"{value:>{width}{spec}}" if value is not None else f"{'n/a':>{width}}"
 
     console.table_header(
-        f"{'variant':<10} {'size (MB)':>10} {'ratio':>7} {'pp512':>9} {'tg128':>9} "
-        f"{'mmlu ret.':>10} {'gsm8k ret.':>11}"
+        f"{'variant':<10} " + " ".join(f"{head:>{width}}" for _f, head, width, _s in columns)
     )
     for variant in ordered_variants:
         row = rows[variant]
         console.plain(
-            f"{variant:<10} {row['size_mb']:>10.1f} {row['compression_ratio']:>6.2f}x "
-            f"{cell(row['pp512_tps'], 9, '.1f')} {cell(row['tg128_tps'], 9, '.1f')} "
-            f"{cell(row['mmlu_retention'], 9, '.1%')} {cell(row['gsm8k_retention'], 10, '.1%')}"
+            f"{variant:<10} "
+            + " ".join(cell(row.get(field), width, spec) for field, _h, width, spec in columns)
         )

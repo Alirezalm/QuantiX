@@ -38,6 +38,19 @@ SUMMARY_CSV_FIELDS = [
     "gsm8k_em",
     "mmlu_retention",
     "gsm8k_retention",
+    # Distribution-level quality, added when the perplexity/KLD phases run.
+    # The database keeps more of the KLD distribution (p99.9, min, mean delta-p)
+    # than the flat format has room for; query it when the tails matter.
+    "ppl",
+    "ppl_ratio",
+    "kld_mean",
+    "kld_median",
+    "kld_p90",
+    "kld_p95",
+    "kld_p99",
+    "kld_max",
+    "top1_agreement",
+    "delta_p_rms",
 ]
 
 # Scalar metrics: CSV column -> (phase, metric, unit).
@@ -52,6 +65,16 @@ _SCALAR_METRICS: dict[str, tuple[str, str, str]] = {
     "peak_rss_mb": ("latency", "peak_rss", "MiB"),
     "mmlu_acc": ("mmlu", "mmlu_acc", "ratio"),
     "gsm8k_em": ("gsm8k", "gsm8k_em", "ratio"),
+    "ppl": ("perplexity", "ppl", "ppl"),
+    "ppl_ratio": ("kld", "ppl_ratio", "ratio"),
+    "kld_mean": ("kld", "kld_mean", "nats"),
+    "kld_median": ("kld", "kld_median", "nats"),
+    "kld_p90": ("kld", "kld_p90", "nats"),
+    "kld_p95": ("kld", "kld_p95", "nats"),
+    "kld_p99": ("kld", "kld_p99", "nats"),
+    "kld_max": ("kld", "kld_max", "nats"),
+    "top1_agreement": ("kld", "top1_agreement", "ratio"),
+    "delta_p_rms": ("kld", "delta_p_rms", "ratio"),
 }
 
 # Provenance columns appended after the legacy 15, so a CSV read out of context

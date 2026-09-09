@@ -607,7 +607,7 @@ def fig04_decode_throughput(rows, colors, outdir):
     return "fig04_decode_throughput"
 
 
-def fig05_ttft(rows, colors, outdir):
+def fig05_ttft_latency(rows, colors, outdir):
     data = _with(rows, "ttft_median_ms", "ttft_p95_ms")
     if not data:
         return None
@@ -728,7 +728,7 @@ def fig10_pareto_gsm8k_vs_size(rows, colors, outdir):
     return "fig10_pareto_gsm8k_vs_size"
 
 
-def fig11_pareto_mmlu_vs_decode(rows, colors, outdir):
+def fig11_pareto_mmlu_vs_decode_speed(rows, colors, outdir):
     data = _with(rows, "tg128_tps", "mmlu_acc")
     if len(data) < 2:
         return None
@@ -832,19 +832,144 @@ def fig12_tradeoff_heatmap(rows, colors, outdir):
     return "fig12_tradeoff_heatmap"
 
 
+
+def fig13_perplexity(rows, colors, outdir):
+    """Perplexity on the calibration corpus — the direct measure of damage."""
+    data = _with(rows, "ppl")
+    if not data:
+        return None
+    baseline = _baseline_row(data)["ppl"]
+    deltas = [f"{(row['ppl'] / baseline - 1) * 100:+.1f}%" if row["variant"] != "F16"
+              else "baseline" for row in data]
+    _bar_panel(data, colors, key="ppl",
+               title="Perplexity",
+               subtitle="Loss on the calibration corpus · lower is better",
+               xlabel="Perplexity", fmt=lambda v: f"{v:.3f}",
+               outdir=outdir, stem="fig13_perplexity", deltas=deltas,
+               baseline=baseline, baseline_label=f"F16 baseline · {baseline:.3f}",
+               footnote=f"{SOURCE_NOTE} · llama-perplexity on a fixed corpus; "
+                        "comparable only across runs using the same text")
+    return "fig13_perplexity"
+
+
+def fig14_kl_divergence(rows, colors, outdir):
+    """Mean KL divergence per variant, with the tail of the distribution drawn in.
+
+    The mean alone hides the failure mode that matters: a variant can be
+    faithful on most tokens and badly wrong on a few. The whisker spans the
+    median to the 99th percentile, and the caret marks the maximum.
+    """
+    data = _with(rows, "kld_mean")
+    if not data:
+        return None
+
+    variants = [row["variant"] for row in data]
+
+    fig, ax = _new_figure(
+        "KL divergence from the full-precision baseline",
+        "Mean divergence per token, with median-to-99th-percentile spread · lower is better",
+        BAR_AXES,
+    )
+
+    # Divergence spans several orders of magnitude between a Q8_0 and a Q2_K, so
+    # a linear axis would collapse everything but the worst variant onto zero.
+    # The lower bound is a floor rather than the smallest value, because a
+    # near-lossless variant's median can be arbitrarily close to it.
+    spread = [row[key] for row in data
+              for key in ("kld_median", "kld_mean", "kld_p99", "kld_max")
+              if row.get(key) is not None and row[key] > 0]
+    ax.set_xscale("log")
+    ax.set_xlim(min(spread) * 0.35, max(spread) * 3.2)
+    # Match _bar_panel's row geometry so this reads as part of the same set.
+    ax.set_ylim(len(data) - 0.5, -0.5)
+
+    for i, row in enumerate(data):
+        low, high = row.get("kld_median"), row.get("kld_p99")
+        if low is not None and high is not None and low > 0:
+            ax.plot([low, high], [i, i], color=AXIS, lw=1.4, zorder=2,
+                    solid_capstyle="butt")
+        peak = row.get("kld_max")
+        if peak is not None and peak > 0:
+            ax.plot(peak, i, marker="|", ms=9, color=INK_MUTED, zorder=3)
+        ax.plot(row["kld_mean"], i, "o", ms=10, color=colors[row["variant"]],
+                mec=SURFACE, mew=2, zorder=4)
+        ax.text(row["kld_mean"], i - 0.30, f"{row['kld_mean']:.4f}", ha="center",
+                va="bottom", fontsize=8.4, fontweight="bold", color=INK)
+
+    ax.set_yticks(range(len(variants)), variants)
+    ax.set_xlabel("KL divergence (nats, log scale)")
+    ax.grid(True, axis="x")
+    _standard_spines(ax, left=True, bottom=True)
+
+    handles = [
+        Line2D([], [], marker="o", ls="", ms=8, color=INK_MUTED, mec=SURFACE, mew=2,
+               label="mean"),
+        Line2D([], [], color=AXIS, lw=1.4, label="median to 99th pct"),
+        Line2D([], [], marker="|", ls="", ms=9, color=INK_MUTED, label="maximum"),
+    ]
+    # Above the plot rather than inside it: with few variants the rows are far
+    # apart and any in-axes corner lands on top of one.
+    ax.legend(handles=handles, loc="lower right", bbox_to_anchor=(1.0, 1.005),
+              ncol=3, frameon=False, fontsize=8.2, labelcolor=INK,
+              handlelength=1.4, columnspacing=1.6)
+
+    _save(fig, outdir, "fig14_kl_divergence",
+          f"{SOURCE_NOTE} · llama-perplexity --kl-divergence against this model's own baseline")
+    return "fig14_kl_divergence"
+
+
+def fig15_top1_agreement(rows, colors, outdir):
+    """How often the quantized model still picks the baseline's top token."""
+    data = _with(rows, "top1_agreement")
+    if not data:
+        return None
+    _bar_panel(data, colors, key="top1_agreement", scale=100,
+               title="Top-1 token agreement",
+               subtitle="Share of tokens where the variant's most likely token matches "
+                        "the baseline's · higher is better",
+               xlabel="Agreement (%)", fmt=lambda v: f"{v:.1f}%",
+               outdir=outdir, stem="fig15_top1_agreement",
+               baseline=100.0, baseline_label="perfect agreement",
+               footnote=f"{SOURCE_NOTE} · llama-perplexity 'Same top p'")
+    return "fig15_top1_agreement"
+
+
+def fig16_pareto_kld_vs_size(rows, colors, outdir):
+    """Divergence against file size — the trade with a sensitive quality axis.
+
+    The same shape as the MMLU Pareto, but KL divergence resolves differences
+    between adjacent quantizations that a task score cannot.
+    """
+    data = _with(rows, "kld_mean", "size_mb")
+    if len(data) < 2:
+        return None
+    _pareto_panel(data, colors, xkey="size_mb", ykey="kld_mean",
+                  xlabel="GGUF size (MB)", ylabel="Mean KL divergence (nats)",
+                  title="Divergence vs. size",
+                  subtitle="Lower and further left is better; the frontier is what to pick from.",
+                  outdir=outdir, stem="fig16_pareto_kld_vs_size",
+                  footnote=f"{SOURCE_NOTE} · filled markers are Pareto-optimal",
+                  maximize_x=False, maximize_y=False)
+    return "fig16_pareto_kld_vs_size"
+
+
 FIGURES = [
     fig01_model_size,
     fig02_peak_memory,
     fig03_prompt_throughput,
     fig04_decode_throughput,
-    fig05_ttft,
+    fig05_ttft_latency,
     fig06_e2e_latency,
     fig07_mmlu_accuracy,
     fig08_gsm8k_exact_match,
     fig09_pareto_mmlu_vs_size,
     fig10_pareto_gsm8k_vs_size,
-    fig11_pareto_mmlu_vs_decode,
+    fig11_pareto_mmlu_vs_decode_speed,
     fig12_tradeoff_heatmap,
+    fig13_perplexity,
+    fig14_kl_divergence,
+    fig15_top1_agreement,
+    fig16_pareto_kld_vs_size,
 ]
 
 
@@ -863,6 +988,28 @@ def render_family(rows: list[dict], outdir: Path) -> list[str]:
     colors = _variant_colors([row["variant"] for row in ordered])
     outdir.mkdir(parents=True, exist_ok=True)
     set_chart_style()
-    return [stem for stem in (make(ordered, colors, outdir) for make in FIGURES) if stem]
+    drawn = [stem for stem in (make(ordered, colors, outdir) for make in FIGURES) if stem]
+
+    # Remove figures this run cannot support but an earlier one left behind.
+    # Without this, a throughput-only run leaves last week's MMLU chart sitting
+    # in the same directory looking current — the provenance stamp would say
+    # otherwise, but only to someone who reads it.
+    _discard_stale(outdir, keep=set(drawn))
+    return drawn
+
+
+def _discard_stale(outdir: Path, keep: set[str]) -> None:
+    """Delete figures Quantix produces whose data is absent from this render.
+
+    Scoped to the stems in FIGURES, so nothing the user put in the directory is
+    touched. Each figure function is named for the stem it writes, which is what
+    makes a *skipped* figure's filename knowable at all.
+    """
+    for make in FIGURES:
+        stem = make.__name__
+        if stem in keep:
+            continue
+        for suffix in (".png", ".pdf"):
+            outdir.joinpath(stem + suffix).unlink(missing_ok=True)
 
 

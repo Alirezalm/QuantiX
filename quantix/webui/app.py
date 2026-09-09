@@ -41,9 +41,14 @@ from fastapi.staticfiles import StaticFiles
 
 import quantix
 from quantix.db.store import Store
-from quantix.export import TEXT_CSV_FIELDS, families_in_run
+from quantix.export import (
+    TEXT_CSV_FIELDS,
+    export_all_families,
+    families_in_run,
+    import_summary_csv,
+)
 from quantix.plots.render import COMPARISON_DIRNAME
-from quantix.provenance import read_sidecar
+from quantix.provenance import read_sidecar, write_sidecar
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -179,6 +184,16 @@ def _progress_sink(event: dict) -> None:
                 "variant": event["variant"], "family": event.get("family"),
                 "phase": event["phase"],
             }
+        elif kind == "phase_skipped":
+            # A phase that resolved without measuring anything (a baseline's
+            # divergence from itself). It counts as complete: leaving it pending
+            # would stall the progress bar at less than 100%.
+            key = _cell_key(event.get("family"), event["variant"])
+            _JOB["cells"][key][event["phase"]] = {
+                "status": "skipped",
+                "detail": event.get("detail"),
+            }
+            _JOB["completed_units"] += 1
         elif kind == "phase_done":
             key = _cell_key(event.get("family"), event["variant"])
             _JOB["cells"][key][event["phase"]] = {
@@ -264,6 +279,10 @@ def _describe_error(exc: BaseException) -> str:
             f"The step failed (exit code {exc.exit_code}). See the messages below, "
             "or the terminal running `quantix ui` for the full output."
         )
+    # A QuantixError's message is already written for a person to read; the
+    # class name in front of it is noise.
+    if isinstance(exc, quantix.QuantixError):
+        return str(exc)
     return f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
 
 
@@ -580,7 +599,12 @@ async def job_run(request: Request) -> dict:
             )
     phases = [p for p in quantix.RUN_PHASES if requested is None or p in requested]
 
+    corpus = body.get("corpus")
+    ppl_chunks = int(body.get("ppl_chunks") or quantix.DEFAULT_PPL_CHUNKS)
+    ppl_ctx_size = int(body.get("ppl_ctx_size") or quantix.DEFAULT_PPL_CTX_SIZE)
+    run_label = (body.get("label") or "").strip() or None
     families = body.get("families") or None
+    variants = body.get("variants") or None
     known = list(quantix.group_by_family(quantix.discover_models()))
     if families is not None:
         unknown = [f for f in families if f not in known]
@@ -591,11 +615,20 @@ async def job_run(request: Request) -> dict:
                        f"{', '.join(unknown)}.",
             )
 
-    selected_count = (
-        len(files) if families is None
-        else sum(1 for m in quantix.discover_models() if m.family in set(families))
+    # Fail before starting a job the corpus makes impossible: the phases were
+    # named explicitly here, so a missing corpus is an error rather than a skip.
+    if set(phases) & set(quantix.CORPUS_PHASES):
+        quantix.load_corpus(Path(corpus) if corpus else quantix.DEFAULT_CORPUS_PATH,
+                            chunks=ppl_chunks)
+
+    wanted_families = set(families) if families else None
+    wanted_variants = {v.upper() for v in variants} if variants else None
+    selected_count = sum(
+        1 for m in quantix.discover_models()
+        if (wanted_families is None or m.family in wanted_families)
+        and (wanted_variants is None or m.variant.upper() in wanted_variants)
     )
-    label = "Full pipeline" if len(phases) == len(quantix.RUN_PHASES) else (
+    phase_title = "Full pipeline" if len(phases) == len(quantix.RUN_PHASES) else (
         ", ".join(quantix.PHASE_METRICS[p]["label"] for p in phases)
     )
     # "variants" for the GGUF count and "models" for families: the run measures
@@ -607,13 +640,16 @@ async def job_run(request: Request) -> dict:
     )
     return _start_job(
         "run",
-        f"{label} · {selected_count} {noun}{'' if selected_count == 1 else 's'}{scope}",
+        f"{phase_title} · {selected_count} {noun}"
+        f"{'' if selected_count == 1 else 's'}{scope}",
         "grid",
         target=lambda p, c: quantix.run_all(
             latency_runs=latency_runs, limit=limit,
             outfile=Path(outfile) if outfile else None,
             phases=phases, on_progress=p, should_cancel=c,
-            families=families,
+            families=families, variants=variants, label=run_label,
+            corpus=Path(corpus) if corpus else None,
+            ppl_chunks=ppl_chunks, ppl_ctx_size=ppl_ctx_size,
         ),
         limit=limit,
         latency_runs=latency_runs,
@@ -846,15 +882,62 @@ def api_run(run_id: int) -> dict:
             raise HTTPException(status_code=404, detail=f"No run {run_id}.")
         measurements = store.measurements_for_run(run_id)
         checks = store.checks_for_run(run_id)
+        artifacts = store.artifacts_for_run(run_id)
 
     return {
         "run": run,
         "params": json.loads(run["params_json"]) if run["params_json"] else {},
         "checks": checks,
+        "artifacts": artifacts,
         "families": sorted({m["family"] for m in measurements}),
         "variants": sorted({m["variant"] for m in measurements}),
         "measurement_count": len(measurements),
+        "metrics": sorted({m["metric"] for m in measurements}),
+        "phases": sorted({m["phase"] for m in measurements}),
     }
+
+
+@app.post("/api/runs/{run_id}/export")
+def api_run_export(run_id: int) -> dict:
+    """Write every family in a run out as a summary CSV, with its sidecar.
+
+    The same thing `quantix db export --all` does. Exporting is cheap and
+    synchronous — it reads rows and writes text — so it does not go through the
+    job machinery.
+    """
+    if not quantix.DEFAULT_DB_PATH.exists():
+        raise HTTPException(status_code=404, detail="No measurement database yet.")
+    with Store.open(quantix.DEFAULT_DB_PATH) as store:
+        run = store.get_run(run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail=f"No run {run_id}.")
+        written = export_all_families(store, run_id, quantix.DEFAULT_PROCESSED_DIR)
+        checks = store.checks_for_run(run_id)
+        for name, target in written.items():
+            write_sidecar(target, run, checks, family=name)
+    return {"written": {name: str(path) for name, path in written.items()}}
+
+
+@app.post("/api/runs/import")
+async def api_run_import(request: Request) -> dict:
+    """Load a pre-database summary CSV into the store as one completed run.
+
+    The counterpart to `quantix db import`, for summaries produced before the
+    database existed or copied in from another machine.
+    """
+    body = await request.json()
+    csv_path = body.get("csv")
+    if not csv_path:
+        raise HTTPException(status_code=400, detail="csv is required.")
+    target = _contained(Path(csv_path), quantix.DEFAULT_PROCESSED_DIR)
+    if not target.is_file():
+        raise HTTPException(status_code=400, detail=f"{csv_path} not found.")
+
+    family = (body.get("family") or "").strip() or target.stem
+    with Store.open(quantix.DEFAULT_DB_PATH) as store:
+        run_id = import_summary_csv(store, target, family=family, label=body.get("label"))
+        count = len(store.measurements_for_run(run_id))
+    return {"run_id": run_id, "family": family, "measurements": count}
 
 
 @app.post("/api/summaries/upload")

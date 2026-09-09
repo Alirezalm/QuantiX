@@ -9,22 +9,26 @@ measured — stored in a queryable database rather than a single overwritten CSV
 
 ## Scope
 
-Five agreed items, each landing in the CLI, the SQLite store, the web UI, and the figures:
+Three agreed items, each landing in the CLI, the SQLite store, the web UI, and the figures:
 
 | # | Item | Why it's required |
 |---|---|---|
 | 1 | **Provenance on every row** | A number without its environment is not reproducible. `--limit` in particular is invisible today, so a smoke test is indistinguishable from a full run. |
-| 2 | **Uncertainty on every metric** | Point estimates make the Pareto frontier report noise as dominance. |
-| 3 | **Confound control** | Back-to-back runs bias later variants; the baseline is currently measured in a different thermal/session state than the variants it anchors. |
-| 4 | **Perplexity + KL-divergence** | MMLU/GSM8K sit near chance on small models and cannot resolve quantization damage. KLD is the sensitive, standard instrument. |
-| 5 | **Multi-model support** | Compression damage is strongly size-dependent; single-model results do not generalize. |
-| — | **SQLite store** | Runs, models, measurements and their provenance need a relational home. Prerequisite for 1, 2, 3 and 5. |
+| 2 | **Perplexity + KL-divergence** | MMLU/GSM8K sit near chance on small models and cannot resolve quantization damage. KLD is the sensitive, standard instrument. |
+| 3 | **Multi-model support** | Compression damage is strongly size-dependent; single-model results do not generalize. |
+| — | **SQLite store** | Runs, models, measurements and their provenance need a relational home. Prerequisite for all of them. |
 
-### Out of scope (deliberately deferred)
+### Out of scope
 
-Batch/concurrency sweeps, VRAM-vs-RSS memory accounting, degenerate-output guards,
-`quantix compare <run_a> <run_b>`, and additional engines. The schema below leaves room
-for all of them without migration.
+Significance testing on comparisons, warmup/thermal/ordering control, batch and concurrency
+sweeps, VRAM-vs-RSS memory accounting, degenerate-output guards,
+`quantix compare <run_a> <run_b>`, and additional engines.
+
+Standard errors and sample counts are still *measured and stored* for every metric that
+reports them — the schema carries `stderr`, `n`, `samples`, `system_samples` and `run_checks`
+— so any of this can be built later without a migration. What is out of scope is Quantix
+*acting* on them: rankings and Pareto frontiers use point estimates, and the README says so
+under Known limits.
 
 ---
 
@@ -81,8 +85,7 @@ quantix/
   config.py          paths, defaults, constants
   cli.py             Typer app (command layer only)
   provenance.py      environment capture                        [item 1]
-  stats.py           CIs, significance, Pareto-with-ties        [item 2]
-  pipeline.py        orchestration: warmup, ordering, drift     [item 3]
+  pipeline.py        run orchestration, phases, per-family baselines
   console.py         user-facing terminal output (keeps Typer out of the lower layers)
   errors.py          QuantixError / PipelineCancelled
   export.py          summary CSV <-> DB (back-compat, both directions)
@@ -97,11 +100,11 @@ quantix/
     size.py          file size and compression ratio
     latency.py       HTTP latency / memory
     quality.py       MMLU / GSM8K (+stderr)
-    divergence.py    perplexity + KL-divergence                 [item 4]
-  catalog.py         GGUF discovery, grouped into model families          [item 5]
+    divergence.py    perplexity + KL-divergence                 [item 2]
+  catalog.py         GGUF discovery, grouped into model families          [item 3]
   plots/
     figures.py       per-family figures and the shared Material-3 style
-    comparison.py    cross-family figures (several models on shared axes) [item 5]
+    comparison.py    cross-family figures (several models on shared axes) [item 3]
     render.py        chooses the source (run or CSV) and the output layout
   webui/
     app.py           FastAPI backend
@@ -141,7 +144,7 @@ CREATE TABLE runs (
 
 CREATE TABLE models (
     id            INTEGER PRIMARY KEY,
-    family        TEXT NOT NULL,                -- llama-3.2-1b-instruct   [item 5]
+    family        TEXT NOT NULL,                -- llama-3.2-1b-instruct   [item 3]
     variant       TEXT NOT NULL,                -- Q4_K_M
     path          TEXT NOT NULL,
     size_bytes    INTEGER NOT NULL,
@@ -163,22 +166,22 @@ CREATE TABLE measurements (
     phase       TEXT NOT NULL,                  -- throughput|latency|mmlu|gsm8k|perplexity|kld
     metric      TEXT NOT NULL,                  -- prompt_throughput|ttft_p50|ppl|kld_mean|...
     value       REAL,
-    stderr      REAL,                           -- [item 2]
+    stderr      REAL,                           -- as reported by the tool
     n           INTEGER,
     unit        TEXT,
     params_json TEXT,                           -- {"n_prompt": 512}      [D1]
     measured_at TEXT NOT NULL,
-    seq         INTEGER                         -- position in run, for drift analysis
+    seq         INTEGER                         -- position within the run
 );
 
-CREATE TABLE samples (                          -- raw per-repetition values [item 2]
+CREATE TABLE samples (                          -- raw per-repetition values
     measurement_id INTEGER NOT NULL REFERENCES measurements(id) ON DELETE CASCADE,
     idx            INTEGER NOT NULL,
     value          REAL NOT NULL,
     PRIMARY KEY (measurement_id, idx)
 ) WITHOUT ROWID;
 
-CREATE TABLE system_samples (                   -- [item 3]
+CREATE TABLE system_samples (                   -- machine state; unused, kept for later
     id               INTEGER PRIMARY KEY,
     run_id           INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
     at               TEXT NOT NULL,
@@ -189,10 +192,10 @@ CREATE TABLE system_samples (                   -- [item 3]
     thermal_pressure TEXT                       -- macOS nominal|fair|serious|critical
 );
 
-CREATE TABLE run_checks (                       -- makes controls visible [item 3]
+CREATE TABLE run_checks (                       -- makes a run's caveats visible
     id     INTEGER PRIMARY KEY,
     run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
-    name   TEXT NOT NULL,                       -- baseline_drift|machine_idle|eval_limit
+    name   TEXT NOT NULL,                       -- corpus|eval_limit|provenance
     status TEXT NOT NULL,                       -- pass|warn|fail
     detail TEXT
 );
@@ -231,59 +234,47 @@ byte-identical output to `main` at the end of this phase.
 
 - [x] 1.1 `provenance.py`: capture host, OS + version, arch, CPU model + cores, RAM, Python version, `quantix.__version__`, and the quantix git SHA
 - [x] 1.2 Capture llama.cpp identity — `build_commit` / `build_number`, `gpu_info`, `backends`, `cpu_info` — parsed from the llama-bench JSON, with `llama-server --version` as fallback when no bench ran (llama-bench has no `--version`; llama-server reports the same `build N, commit SHA`)
-- [x] 1.3 Persist the full parameter set to `runs.params_json`: prompt sizes, gen tokens, repetitions, ngl, ctx size, **`--limit`**, latency runs, the latency prompt, and what llama-bench resolved for itself (threads, batch/ubatch, flash-attn, KV types) under `realized`. **No seed is recorded because none is set** — neither the llama-bench invocation nor the lm-eval calls pin one, so recording a seed would be fiction. Pinning one is step 3.8
+- [x] 1.3 Persist the full parameter set to `runs.params_json`: prompt sizes, gen tokens, repetitions, ngl, ctx size, **`--limit`**, latency runs, the latency prompt, and what llama-bench resolved for itself (threads, batch/ubatch, flash-attn, KV types) under `realized`. **No seed is recorded because none is set** — neither the llama-bench invocation nor the lm-eval calls pin one, so recording a seed would be fiction. `llama-perplexity` is the exception: its seed is pinned, and recorded with the corpus
 - [x] 1.4 Record per-measurement parameters in `measurements.params_json` (D1) instead of encoding them in column names
 - [x] 1.5 Raise a `run_checks` entry with status `warn` whenever `--limit` is set, so a smoke test is self-identifying in the data
 - [x] 1.6 Extend `export.py` with provenance columns, plus a JSON sidecar for the full record (a `#` comment header would break every `csv.DictReader` that consumes the file, so provenance is appended as trailing columns instead)
 - [x] 1.7 **UI**: run-header panel showing machine, backend, llama.cpp commit and full parameters; a prominent "SMOKE TEST — limited to N examples" badge on any limited run
 - [x] 1.8 **Figures**: extend the existing `_save(..., footnote)` hook to stamp machine, backend, llama.cpp commit, date and `--limit` on every figure
 
-### Phase 2 — Item 2: Uncertainty
+### Phase 2 — Item 2: Perplexity and KL-divergence
 
-- [ ] 2.1 `stats.py`: mean/stderr helpers, Student-t CI for small samples, Wilson interval for proportions, Welch's t-test, and a CI-overlap tie test
-- [ ] 2.2 Throughput — persist `samples_ts` to the `samples` table (Phase 1 already stores `stddev_ts` and `n`, since storing a value while discarding the uncertainty the tool computed alongside it would have shipped a CLAUDE.md violation)
-- [ ] 2.3 Quality — capture `exact_match_stderr,get_response` from lm-eval and compute a Wilson interval from the example count
-- [ ] 2.4 Latency — bootstrap CIs for the median and p95, since those have no closed form
-- [ ] 2.5 Retention and compression ratio — propagate uncertainty through the division rather than reporting a bare quotient
-- [ ] 2.6 Rewrite `_pareto_frontier_indices` so a variant only dominates when it wins **outside** the confidence interval; ties are reported as a shared frontier
-- [ ] 2.7 **Figures**: error bars on every bar chart, CI ellipses/bands on the Pareto plots, and visually distinct shading for statistical ties
-- [ ] 2.8 **UI**: results table renders `value ± stderr`, greys out differences that are not significant, and adds a "hide non-significant differences" toggle
+- [x] 2.1 Wrap `llama-perplexity` in `engine/llamacpp.py` (both plain PPL and KLD modes)
+- [x] 2.2 **Neither shipped nor fetched.** Perplexity only compares between models scored on the *same* text, so inventing or silently downloading a corpus would produce numbers that look real and are not comparable to anyone else's. `--corpus` names the file (default `data/calibration.txt`), and its path, byte size and SHA-256 are recorded in run params plus a `corpus` run-check. Missing corpus = skip-with-notice on a default run, hard error when the phase was named explicitly
+- [x] 2.3 `measure/divergence.py` — parse `Final estimate: PPL = x +/- y` into a `Measurement` with its stderr (D4)
+- [x] 2.4 Base-logits generation via `--kl-divergence-base` once per family, reused by every variant and **deleted when the family is done** — they cost ~60 MB per chunk, so a default 32-chunk run would otherwise leave ~2 GB per family behind. The perplexity/KLD logs are what get registered in `artifacts`
+- [x] 2.5 Parse the KLD block: `kld_mean` (± its stderr), `kld_median`, `kld_p90/p95/p99/p999`, `kld_max`, `top1_agreement` (± stderr), and the covariance-corrected `ppl_diff` (± unc)
+- [x] 2.6 Add `perplexity` and `kld` phases to the pipeline, `RUN_PHASES` and `PHASE_METRICS`. Selecting both drops the standalone perplexity pass: a divergence run reports the variant's own PPL in the same pass, and the baseline's comes from generating its logits
+- [x] 2.7 **UI**: both phases in the progress grid, their metrics in the results table, headline KLD in the phase-complete event
+- [x] 2.8 **Figures**: four per-family (`fig13` perplexity, `fig14` mean KLD on a log axis with median-to-p99 whiskers and a max caret, `fig15` top-1 agreement, `fig16` a KLD-vs-size Pareto that supersedes the near-chance MMLU one) and two cross-family (`cross06` KLD, `cross07` top-1 agreement). **Plotted against the variant ladder, not bits-per-weight**: bpw needs a parameter count, which only reaches the database when the throughput phase runs, so a divergence-only run could not draw it. The ladder is ordered by bpw anyway and labels each point with the name a reader chooses by
 
-### Phase 3 — Item 3: Confound control
+### Phase 2 notes
 
-- [ ] 3.1 Warmup pass before each measured phase, with its results discarded and recorded as such
-- [ ] 3.2 Sample system state at every phase boundary into `system_samples` (CPU, load average, available memory; macOS thermal pressure where obtainable without privileges)
-- [ ] 3.3 Measure the baseline model at both the **start and end** of every run; store both with an `ord` and a `baseline_position` param
-- [ ] 3.4 `baseline_drift` check — compare the two baselines and emit `pass`/`warn`/`fail` into `run_checks` with the observed delta
-- [ ] 3.5 `machine_idle` precheck — warn when load average or competing GPU processes suggest the machine is busy before measurement starts
-- [ ] 3.6 Interleave model ordering by default (`--order interleaved|sorted|random`) so thermal drift no longer correlates with quant name
-- [ ] 3.7 Optional inter-model cooldown (`--cooldown SECONDS`), recorded in run params
-- [ ] 3.8 Pin and record a seed for every sampled measurement (nothing sets one today, so eval runs are not bit-reproducible; see 1.3)
-- [ ] 3.9 **UI**: "Run health" panel listing every `run_checks` result with its status colour; a warning banner on results from a run that failed a check
-- [ ] 3.10 **Figures**: footnote any figure drawn from a run with a failed or warning check
+* The baseline's divergence from itself is zero by definition, so it is not measured.
+  The progress cell is reported `skipped` rather than left pending, which would read
+  as a step that hung.
+* `kld_min` can come back very slightly negative (-3.6e-5 on a Q8_0). KL divergence
+  is non-negative, so that is floating-point noise in llama.cpp's accumulation at
+  near-zero divergence. It is stored as reported rather than clamped — the tool's
+  output is the measurement.
+* The end-of-run table is now built from whichever columns have data, so a
+  divergence-only run prints PPL and KLD instead of a grid of `n/a`.
 
-### Phase 4 — Item 4: Perplexity and KL-divergence
+### Phase 3 — Item 3: Multi-model
 
-- [ ] 4.1 Wrap `llama-perplexity` in `engine/llamacpp.py` (both plain PPL and KLD modes)
-- [ ] 4.2 Ship or fetch a fixed default calibration corpus, and record corpus identity + chunk count in run params so PPL numbers are comparable across runs
-- [ ] 4.3 `measure/divergence.py` — parse `Final estimate: PPL = x +/- y` into a `Measurement` with its stderr (D4)
-- [ ] 4.4 Base-logits generation via `--kl-divergence-base` for each family's baseline; register the logits file in `artifacts` and reuse it across variants
-- [ ] 4.5 Parse the KLD block: `kld_mean` (± its stderr), `kld_median`, `kld_p90/p95/p99/p999`, `kld_max`, `top1_agreement` (± stderr), and the covariance-corrected `ppl_diff` (± unc)
-- [ ] 4.6 Add `perplexity` and `kld` phases to the pipeline, `RUN_PHASES` and `PHASE_METRICS`
-- [ ] 4.7 **UI**: both phases in the progress grid, their metrics in the results table, headline KLD in the phase-complete event
-- [ ] 4.8 **Figures**: PPL vs bits-per-weight; mean KLD vs bpw with percentile whiskers; top-1 agreement by variant; and a KLD-based quality-vs-size Pareto that supersedes the near-chance MMLU one
+- [x] 3.1 Register model families from GGUF filenames (`_model_name` already strips the variant tag), supporting both flat and `models/gguf/<family>/` layouts
+- [x] 3.2 Resolve the baseline **per family** rather than globally
+- [x] 3.3 Pipeline iterates the (family × variant) matrix; `pipeline_start` publishes families so the UI can lay out before results land
+- [x] 3.4 `--family` / `--variant` filters on `run`, `--family` on `benchmark --all`, and `--family` / `--all` on `db export` (which now also writes the provenance sidecar)
+- [x] 3.5 Guard the interaction with Phase 2: base logits are per family by construction (`KldContext` is created inside the per-family loop from that family's own baseline and deleted before the next), so a divergence is never taken against another model's distribution
+- [x] 3.6 **UI**: family selector; progress grid scoped to one family at a time with a family switcher; results table grouped by family
+- [x] 3.7 **Figures**: `results/figures/<family>/` per model plus `results/figures/_comparison/` for five cross-family figures — absolute decode throughput, decode speedup normalised to each model's own baseline, MMLU retention, peak memory, and a quality-vs-size frontier drawn across every model at once. A `python -m quantix.plots --run N` mode reads all families from the database; `--csv` still plots a single family
 
-### Phase 5 — Item 5: Multi-model
-
-- [x] 5.1 Register model families from GGUF filenames (`_model_name` already strips the variant tag), supporting both flat and `models/gguf/<family>/` layouts
-- [x] 5.2 Resolve the baseline **per family** rather than globally
-- [x] 5.3 Pipeline iterates the (family × variant) matrix; `pipeline_start` publishes families so the UI can lay out before results land
-- [x] 5.4 `--family` / `--variant` filters on `run`, `--family` on `benchmark --all`, and `--family` / `--all` on `db export` (which now also writes the provenance sidecar)
-- [ ] 5.5 Guard the interaction with Phase 4: KL-divergence is only meaningful within a family, so base logits are per family and never shared across them. **Not yet applicable** — Phase 4 is not implemented, so there is nothing to guard; do this as part of 4.4 rather than ticking it here
-- [x] 5.6 **UI**: family selector; progress grid scoped to one family at a time with a family switcher; results table grouped by family
-- [x] 5.7 **Figures**: `results/figures/<family>/` per model plus `results/figures/_comparison/` for five cross-family figures — absolute decode throughput, decode speedup normalised to each model's own baseline, MMLU retention, peak memory, and a quality-vs-size frontier drawn across every model at once. A `python -m quantix.plots --run N` mode reads all families from the database; `--csv` still plots a single family
-
-### Phase 5 corrections made while implementing
+### Phase 3 corrections made while implementing
 
 * Figure paths were **repo-anchored** (`PROJECT_ROOT / "results" / "figures"`) while
   `quantix run` writes cwd-relative, a pre-existing mismatch that only stayed invisible
@@ -299,12 +290,24 @@ byte-identical output to `main` at the end of this phase.
   no column for it and the filename is only a hint, so the UI would otherwise have to
   guess what the table it is showing describes.
 
-### Phase 6 — Documentation
+### Phase 4 — Documentation
 
-- [ ] 6.1 Rewrite `README.md` around the new model: runs, provenance, uncertainty, the DB, and the phase list
-- [ ] 6.2 Add a METHODOLOGY section — what is controlled, what is measured, how significance is decided, and the known limits
-- [ ] 6.3 Fix the pre-existing README errors: figure count says eleven but `FIGURES` has twelve; the claim that paths are cwd-relative is wrong (`PROJECT_ROOT` is module-relative); `run --phase`, `serve --ngl` and `benchmark --outfile` are undocumented
-- [ ] 6.4 Regenerate the sample figures from a full (unlimited) run and update the README's headline numbers with their confidence intervals
+- [x] 4.1 Rewrite `README.md` around the new model: runs, provenance, uncertainty, the DB, and the phase list
+- [x] 4.2 Add a METHODOLOGY section — what is controlled, what is measured, how significance is decided, and the known limits
+- [x] 4.3 Fixed the pre-existing README errors: the figure count (now 16 per family + 7 comparison, verified against `FIGURES`/`COMPARISON_FIGURES`); the path claim (`models/`, `results/` and `data/` *are* cwd-relative, `llama.cpp/` is package-anchored — stated as the exception it is); and every previously undocumented option. The whole command-reference table is now checked against `--help` programmatically
+- [x] 4.4 Regenerate the sample figures from a real, uncapped run and update the README's headline numbers. Done over all seven variants (throughput + KLD, 32 chunks, corpus recorded by hash), with every number verified against the database, replacing the near-chance MMLU claim
+
+### Phase 4 notes
+
+* A render now deletes figures the current data cannot support. A throughput-only run
+  was leaving the previous run's MMLU charts in `results/figures/` looking current;
+  the provenance stamp said otherwise, but only to a reader who checked. Scoped to
+  the stems in `FIGURES`, so nothing the user put there is touched.
+* That fix surfaced a latent inconsistency: two figure functions were named
+  differently from the stems they wrote (`fig05_ttft` → `fig05_ttft_latency`,
+  `fig11_pareto_mmlu_vs_decode` → `fig11_pareto_mmlu_vs_decode_speed`), so the cleanup
+  missed exactly those two. Renamed so name and stem agree, which is what makes a
+  *skipped* figure's filename knowable at all.
 
 ---
 

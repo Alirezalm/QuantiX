@@ -2,7 +2,7 @@
 
 llama-bench writes one object per test with ~40 fields. These readers
 currently surface the averages the summary CSV needs; the raw file is kept on
-disk (and, from Phase 1, registered in the database) so the fields not read
+disk and registered in the database, so the fields not read
 here — `stddev_ts`, `samples_ts`, `build_commit`, the device and threading
 parameters — remain recoverable without re-running the benchmark.
 """

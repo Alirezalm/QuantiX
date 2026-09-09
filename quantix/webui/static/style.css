@@ -592,6 +592,8 @@ table.data tr.baseline td { background: #FAF6FF; }
   background: var(--success-container); color: #0B4A1E;
 }
 .cost.slow { background: var(--warn-container); color: var(--on-warn-container); }
+/* Perplexity and KL-divergence: minutes, not the hours a full eval takes. */
+.cost.medium { background: #E7E0EC; color: var(--on-surface-variant); }
 
 .scope {
   display: block;
@@ -980,3 +982,47 @@ table.data caption.empty { caption-side: bottom; margin-top: 10px; }
 }
 
 #figure-group-note { margin: -6px 0 4px; }
+
+/* A phase that resolved without measuring: a baseline has no divergence from
+   itself. Distinct from pending, which still has work to do. */
+.cell.skipped {
+  color: var(--on-surface-variant);
+  background: repeating-linear-gradient(
+    -45deg, transparent, transparent 4px, var(--grid) 4px, var(--grid) 5px);
+}
+
+/* ---------- runs: the measurement database ---------- */
+
+.run-row { cursor: pointer; }
+.run-row:hover { background: var(--card-high); }
+.run-row.is-selected { background: var(--primary-container); }
+.run-row.is-selected td { color: var(--on-primary-container); }
+
+.run-status {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .03em;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--card-high);
+  color: var(--on-surface-variant);
+}
+.run-status.is-completed { background: var(--success-container); color: var(--success); }
+.run-status.is-running   { background: var(--primary-container); color: var(--on-primary-container); }
+.run-status.is-failed    { background: var(--error-container); color: #6E1712; }
+.run-status.is-cancelled { background: var(--warn-container); color: var(--on-warn-container); }
+
+.run-detail { display: grid; gap: 12px; }
+
+/* A variant chip is on by default and dims when excluded, so the filter reads
+   as "everything, minus what you switched off". */
+.variant-chip {
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  font-family: var(--mono);
+  transition: opacity .12s, border-color .12s;
+}
+.variant-chip::before { display: none; }
+.variant-chip.is-off { opacity: .42; text-decoration: line-through; }
+.variant-chip:hover { border-color: var(--outline); }

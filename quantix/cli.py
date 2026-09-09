@@ -14,6 +14,8 @@ import typer
 
 from . import console
 from .config import (
+    DEFAULT_CORPUS_PATH,
+    DEFAULT_GGUF_DIR,
     DEFAULT_CTX_SIZE,
     DEFAULT_DB_PATH,
     DEFAULT_GEN_TOKENS,
@@ -21,12 +23,15 @@ from .config import (
     DEFAULT_NGL,
     DEFAULT_PARALLEL,
     DEFAULT_PORT,
+    DEFAULT_PPL_CHUNKS,
+    DEFAULT_PPL_CTX_SIZE,
     DEFAULT_PROCESSED_DIR,
     DEFAULT_PROMPT_SIZES,
     DEFAULT_REPETITIONS,
     GGUFOutType,
     QuantType,
 )
+from .catalog import baseline_for, discover_models, group_by_family
 from .db.store import Store
 from .engine.hub import download_model
 from .engine.llamacpp import benchmark_model, convert_to_gguf, quantize_model, serve_model
@@ -206,6 +211,21 @@ def run_command(
         None, "--variant",
         help="Quantization type to measure (e.g. Q4_K_M); repeat to pick several.",
     ),
+    corpus: Optional[Path] = typer.Option(
+        None, "--corpus",
+        help=(
+            "Calibration text for the perplexity and KL-divergence phases "
+            f"(default: {DEFAULT_CORPUS_PATH}). Numbers only compare across runs "
+            "that used the same corpus."
+        ),
+    ),
+    ppl_chunks: int = typer.Option(
+        DEFAULT_PPL_CHUNKS, "--ppl-chunks",
+        help="Chunks of the corpus to score. KL-divergence stores ~60 MB of logits per chunk.",
+    ),
+    ppl_ctx_size: int = typer.Option(
+        DEFAULT_PPL_CTX_SIZE, "--ppl-ctx", help="Tokens per perplexity chunk."
+    ),
     label: Optional[str] = typer.Option(
         None, "--label", help="Human name for this run, shown in `quantix db runs` and the UI."
     ),
@@ -213,7 +233,7 @@ def run_command(
         DEFAULT_DB_PATH, "--db", help="Measurement database to record this run in."
     ),
 ):
-    """Benchmark, latency-test, and evaluate every GGUF model, writing one summary CSV.
+    """Measure every GGUF model on disk, recording each result in the database.
 
     Every measurement is recorded in the database together with the machine,
     backend, llama.cpp build and parameters that produced it; the CSVs are then
@@ -224,6 +244,10 @@ def run_command(
     baseline and gets its own CSV, because ratios and retention only mean
     something within a family.
 
+    The perplexity and KL-divergence phases need a calibration corpus. Without
+    one they are skipped with a notice, unless you named them with --phase, in
+    which case the missing corpus is an error.
+
     Pass --phase to measure only part of the set: the columns of a skipped
     phase are written empty, and the CSV keeps its full header either way.
     """
@@ -231,6 +255,7 @@ def run_command(
         latency_runs=latency_runs, limit=limit, outfile=outfile,
         phases=phase or None, db_path=db, label=label,
         families=family or None, variants=variant or None,
+        corpus=corpus, ppl_chunks=ppl_chunks, ppl_ctx_size=ppl_ctx_size,
     )
 
 
@@ -252,6 +277,47 @@ def convert(
 ):
     """Convert a local Hugging Face model directory to a GGUF file."""
     convert_to_gguf(model_dir, outfile=outfile, outtype=outtype.value)
+
+
+@app.command()
+def models(
+    family: Optional[List[str]] = typer.Option(
+        None, "--family", "-f", help="Only show these families; repeat to pick several."
+    ),
+):
+    """List the GGUF models on disk, grouped into families.
+
+    The same grouping `run` uses, so this is how to see what `--family` and
+    `--variant` will match before starting a long measurement.
+    """
+    grouped = group_by_family(discover_models())
+    if not grouped:
+        raise QuantixError(
+            f"No .gguf files found in {DEFAULT_GGUF_DIR}. Convert or quantize a model first."
+        )
+    if family:
+        unknown = [f for f in family if f not in grouped]
+        if unknown:
+            raise QuantixError(
+                f"Unknown model famil{'y' if len(unknown) == 1 else 'ies'}: "
+                f"{', '.join(unknown)}. Found: {', '.join(grouped)}."
+            )
+        grouped = {f: grouped[f] for f in grouped if f in set(family)}
+
+    for name, members in grouped.items():
+        base = baseline_for(members)
+        total_mb = sum(m.size_bytes for m in members) / 1_000_000
+        console.heading(
+            f"\n{name}  ({len(members)} variant{'s' if len(members) != 1 else ''}, "
+            f"baseline {base.variant}, {total_mb:,.0f} MB on disk)"
+        )
+        console.table_header(f"  {'variant':<10} {'size (MB)':>10} {'ratio':>7}  path")
+        for model in members:
+            ratio = base.size_bytes / model.size_bytes
+            console.plain(
+                f"  {model.variant:<10} {model.size_bytes / 1_000_000:>10.1f} "
+                f"{ratio:>6.2f}x  {model.path}"
+            )
 
 
 @app.command()
@@ -359,6 +425,7 @@ def db_show(
         record = store.get_run(run_id)
         measurements = store.measurements_for_run(run_id)
         checks = store.checks_for_run(run_id)
+        artifacts = store.artifacts_for_run(run_id)
 
     console.heading(f"Run {run_id}  [{record['status']}]")
     for field in ("started_at", "finished_at", "label", "quantix_version",
@@ -383,6 +450,11 @@ def db_show(
                 console.notice(line)
             else:
                 console.error(line)
+    if artifacts:
+        console.table_header("\nRaw output kept")
+        for artifact in artifacts:
+            console.plain(f"  {artifact['kind']:<12} {artifact['path']}")
+
     if record["notes"]:
         console.detail(f"\n  {record['notes']}")
 

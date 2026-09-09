@@ -218,6 +218,7 @@ async function loadModels() {
   renderGGUFLists();
   renderModelSelects();
   renderFamilyPicker();
+  renderRunVariantFilter();
   updateRunScope();
 }
 
@@ -348,7 +349,7 @@ function renderPhasePicker() {
       h("span", { class: "metric-body" },
         h("span", { class: "metric-head" },
           h("strong", { text: meta.label }),
-          h("span", { class: `cost ${meta.cost}`, text: meta.cost === "slow" ? "slow" : "fast" })),
+          h("span", { class: `cost ${meta.cost}`, text: meta.cost })),
         h("span", { class: "metric-sub", text: meta.summary }),
         h("span", { class: "metric-fields" },
           ...meta.metrics.map((m) => h("code", { text: m }))))));
@@ -398,6 +399,36 @@ function renderFamilyPicker() {
 const selectedFamilies = () =>
   $$("#family-picker input[name=family]:checked").map((i) => i.value);
 
+// Variants excluded from the next run. Held as an exclusion set so a newly
+// quantized variant is measured by default rather than silently left out.
+const EXCLUDED_VARIANTS = new Set();
+
+/** Every variant present across all families, in ladder order. */
+function allVariants() {
+  return orderVariants([...new Set((MODELS.gguf || []).map((g) => g.variant))]);
+}
+
+function renderRunVariantFilter() {
+  const host = $("#run-variant-filter");
+  const variants = allVariants();
+  if (variants.length < 2) {
+    setChildren(host);
+    return;
+  }
+  setChildren(host, ...variants.map((variant) => h("button", {
+    class: `chip variant-chip${EXCLUDED_VARIANTS.has(variant) ? " is-off" : ""}`,
+    onclick: () => {
+      EXCLUDED_VARIANTS.has(variant)
+        ? EXCLUDED_VARIANTS.delete(variant)
+        : EXCLUDED_VARIANTS.add(variant);
+      renderRunVariantFilter();
+      updateRunScope();
+    },
+  }, variant)));
+}
+
+const selectedVariants = () => allVariants().filter((v) => !EXCLUDED_VARIANTS.has(v));
+
 /** Restate the selection as "what this run will actually do". */
 function updateRunScope() {
   const out = $("#run-scope");
@@ -405,9 +436,9 @@ function updateRunScope() {
   const phases = selectedPhases();
   const families = (MODELS && MODELS.families) || [];
   const chosen = families.length > 1 ? new Set(selectedFamilies()) : null;
-  const models = chosen
-    ? MODELS.gguf.filter((g) => chosen.has(g.family)).length
-    : MODELS.gguf.length;
+  const keptVariants = new Set(selectedVariants());
+  const models = MODELS.gguf.filter(
+    (g) => (!chosen || chosen.has(g.family)) && keptVariants.has(g.variant)).length;
 
   if (!phases.length) {
     out.textContent = "Select at least one measurement.";
@@ -1024,6 +1055,146 @@ async function loadBenchmarks() {
   }
 }
 
+
+/* ---------- runs: the measurement database ---------- */
+
+let RUNS = [];
+let SELECTED_RUN = null;
+
+async function loadRuns() {
+  const payload = await api("/api/runs");
+  RUNS = payload.runs || [];
+  renderRunsTable(payload);
+  // Keep a selected run in view across a refresh; otherwise open the newest,
+  // which is what someone arriving after a run wants to see.
+  if (RUNS.length) await selectRun(RUNS.some((r) => r.id === SELECTED_RUN) ? SELECTED_RUN : RUNS[0].id);
+  else setChildren($("#run-detail"));
+}
+
+function renderRunsTable(payload) {
+  const table = $("#runs-table");
+  if (!RUNS.length) {
+    setChildren(table);
+    setChildren($("#run-detail"), h("div", { class: "empty" },
+      payload.exists
+        ? "No runs recorded yet — start one on the Measure tab."
+        : `No database yet at ${payload.db}. It is created by the first run.`));
+    $("#run-detail").hidden = false;
+    return;
+  }
+
+  const head = h("tr", {},
+    ...["Run", "Started", "Status", "Label", "Machine", "llama.cpp"]
+      .map((t) => h("th", { text: t })));
+  const rows = RUNS.map((run) => h("tr", {
+    class: `run-row${run.id === SELECTED_RUN ? " is-selected" : ""}`,
+    onclick: () => selectRun(run.id),
+  },
+    h("td", { text: String(run.id) }),
+    h("td", { text: (run.started_at || "").replace("T", " ").replace("+00:00", "") }),
+    h("td", {}, h("span", { class: `run-status is-${run.status}`, text: run.status })),
+    h("td", { text: run.label || "" }),
+    h("td", { text: run.gpu_info || run.cpu_info || "" }),
+    h("td", { class: "mono", text: run.llama_build_commit || "" })));
+
+  setChildren(table, h("thead", {}, head), h("tbody", {}, ...rows));
+}
+
+async function selectRun(runId) {
+  SELECTED_RUN = runId;
+  $$(".run-row").forEach((row, i) =>
+    row.classList.toggle("is-selected", RUNS[i] && RUNS[i].id === runId));
+
+  let detail;
+  try {
+    detail = await api(`/api/runs/${runId}`);
+  } catch (err) {
+    return toast(err.message, "error");
+  }
+  renderRunDetail(detail);
+}
+
+function renderRunDetail(detail) {
+  const box = $("#run-detail");
+  const run = detail.run;
+  const machine = run.cpu_info && run.gpu_info && run.cpu_info.includes(run.gpu_info)
+    ? run.cpu_info
+    : [run.cpu_info, run.gpu_info].filter(Boolean).join(" / ");
+  const corpus = detail.params.corpus;
+
+  const facts = [
+    fact("Machine", machine),
+    fact("Backends", run.backends, { mono: true }),
+    fact("OS", run.os && run.arch ? `${run.os} ${run.arch}` : run.os),
+    fact("Cores / RAM", run.cpu_cores
+      ? `${run.cpu_cores}${run.ram_total_mb ? ` · ${(run.ram_total_mb / 1000).toFixed(1)} GB` : ""}`
+      : null),
+    fact("llama.cpp", run.llama_build_commit
+      ? `${run.llama_build_commit}${run.llama_build_number ? ` (build ${run.llama_build_number})` : ""}`
+      : null, { mono: true }),
+    fact("Quantix", run.quantix_version
+      ? `${run.quantix_version}${run.quantix_git_sha ? ` · ${run.quantix_git_sha}` : ""}`
+      : null, { mono: true }),
+    fact("Host id", run.host, { mono: true }),
+    fact("Started", (run.started_at || "").replace("T", " ").replace("+00:00", " UTC")),
+    fact("Finished", (run.finished_at || "").replace("T", " ").replace("+00:00", " UTC")),
+    fact("Models", detail.families.join(", ")),
+    fact("Variants", detail.variants.join(", ")),
+    fact("Phases", detail.phases.join(", ")),
+    fact("Measurements", detail.measurement_count),
+    fact("Eval limit", detail.params.limit ?? null),
+    fact("Corpus", corpus ? `${corpus.path} · ${corpus.chunks}×${corpus.ctx_size} tokens` : null),
+    fact("Corpus sha256", corpus ? corpus.sha256.slice(0, 16) : null, { mono: true }),
+  ].filter(Boolean);
+
+  const children = [
+    h("div", { class: "run-header-top" },
+      h("h2", {}, `Run ${run.id}`),
+      h("span", { class: `run-status is-${run.status}`, text: run.status }),
+      ...(run.label ? [h("span", { class: "tag" }, run.label)] : [])),
+    h("div", { class: "row" },
+      h("button", { class: "btn filled", onclick: () => exportRun(run.id) },
+        "Export CSVs"),
+      h("button", { class: "btn", onclick: () => startJob("/api/jobs/plot", { run: run.id }) },
+        "Generate figures"),
+      h("button", { class: "btn", onclick: () => showTab("results") },
+        "Open in Results")),
+    h("div", { class: "fact-grid" }, ...facts),
+  ];
+
+  for (const check of detail.checks || []) {
+    children.push(h("p", { class: `run-check is-${check.status}` },
+      h("strong", {}, check.status.toUpperCase()), " ", check.detail || check.name));
+  }
+
+  if (detail.artifacts?.length) {
+    children.push(h("details", { class: "run-params" },
+      h("summary", {}, `Raw tool output kept (${detail.artifacts.length} files)`),
+      h("pre", { class: "mono" },
+        detail.artifacts.map((a) => `${a.kind.padEnd(12)} ${a.path}`).join("\n"))));
+  }
+  if (Object.keys(detail.params || {}).length) {
+    children.push(h("details", { class: "run-params" },
+      h("summary", {}, "Full run parameters"),
+      h("pre", { class: "mono" }, JSON.stringify(detail.params, null, 2))));
+  }
+  if (run.notes) children.push(h("p", { class: "hint compact" }, run.notes));
+
+  setChildren(box, ...children);
+  box.hidden = false;
+}
+
+async function exportRun(runId) {
+  try {
+    const result = await api(`/api/runs/${runId}/export`, { method: "POST" });
+    const names = Object.keys(result.written);
+    toast(`Exported ${names.length} CSV${names.length === 1 ? "" : "s"}: ${names.join(", ")}.`, "ok");
+    await loadSummaries().catch(() => {});
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
 /* ---------- figures ---------- */
 
 let FIGURES = [];        // flat, in group order; the viewer indexes into this
@@ -1374,7 +1545,8 @@ function familyGrid(job, phases, group) {
     const cells = phases.map((phase) => {
       const cell = (job.cells[key] || {})[phase] || { status: "pending" };
       const label = cell.status === "done" ? duration(cell.seconds)
-        : cell.status === "running" ? "···" : "";
+        : cell.status === "running" ? "···"
+        : cell.status === "skipped" ? "—" : "";
       return h("span", { class: `cell ${cell.status}`, text: label });
     });
     // Show the most recent finished phase's headline number for this model.
@@ -1446,6 +1618,10 @@ async function onJobFinished(job) {
     await loadSummaries().catch(() => {});
     await loadBenchmarks().catch(() => {});
   }
+  if (job.kind === "run") {
+    SELECTED_RUN = null;   // show the run that just finished
+    await loadRuns().catch(() => {});
+  }
   if (job.kind === "plot") await loadFigures().catch(() => {});
 }
 
@@ -1460,7 +1636,7 @@ function showTab(name) {
   $$(".panel").forEach((panel) =>
     panel.classList.toggle("is-active", panel.dataset.panel === name));
 
-  const loaders = { figures: loadFigures, serve: loadServe, results: loadSummaries };
+  const loaders = { figures: loadFigures, serve: loadServe, results: loadSummaries, runs: loadRuns };
   if (loaders[name]) loaders[name]().catch((e) => toast(e.message, "error"));
   if (name === "results" && RESULTS_VIEW === "raw") loadBenchmarks();
 }
@@ -1526,6 +1702,13 @@ function initActions() {
     startJob("/api/jobs/run", {
       latency_runs: parseInt($("#run-latency-runs").value, 10),
       limit: Number.isFinite(limit) ? limit : null,
+      ppl_chunks: parseInt($("#run-ppl-chunks").value, 10),
+      ppl_ctx_size: parseInt($("#run-ppl-ctx").value, 10),
+      corpus: $("#run-corpus").value.trim() || null,
+      label: $("#run-label").value.trim() || null,
+      // Sent only when something is actually excluded, so the run records
+      // "every variant" rather than a list that happens to be complete.
+      variants: EXCLUDED_VARIANTS.size ? selectedVariants() : null,
       phases,
       // Omitted entirely when every family is selected, so the job records
       // "all models" rather than a list that happens to be complete today.
@@ -1566,6 +1749,33 @@ function initActions() {
       toast(err.message, "error");
     } finally {
       event.target.value = "";   // let the same file be re-picked
+    }
+  });
+
+  $("#runs-refresh").addEventListener("click", () =>
+    loadRuns().catch((e) => toast(e.message, "error")));
+
+  $("#runs-import-input").addEventListener("change", async (event) => {
+    const file = event.target.files[0];
+    if (!file) return;
+    const form = new FormData();
+    form.append("file", file);
+    try {
+      // Upload puts the CSV where the importer can reach it, then import reads
+      // it into the database as a completed run.
+      const uploaded = await api("/api/summaries/upload", { method: "POST", body: form });
+      const result = await api("/api/runs/import", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ csv: uploaded.path }),
+      });
+      toast(`Imported as run ${result.run_id} (${result.measurements} measurements).`, "ok");
+      SELECTED_RUN = result.run_id;
+      await loadRuns();
+    } catch (err) {
+      toast(err.message, "error");
+    } finally {
+      event.target.value = "";
     }
   });
 

@@ -30,10 +30,10 @@ It is not vendored — see the README.
 
 `ROADMAP.md` holds the implementation plan as a checklist.
 
-- **Work the phases in order.** Later phases assume the store and module layout from
-  Phase 0.
+- **Work the phases in order.** Later phases assume the store and module layout the
+  earlier ones establish.
 - **Tick the box in the same change that implements the step.** A step is done when
-  the CLI path works, the UI reflects it, the figures regenerate, and `quantix export`
+  the CLI path works, the UI reflects it, the figures regenerate, and `quantix db export`
   still produces a readable CSV — not when the code merely compiles.
 - If a step turns out to be wrong or unnecessary, edit the roadmap and say why in the
   commit rather than silently skipping it.
@@ -48,7 +48,7 @@ See `ROADMAP.md` §D5 for the target package layout. The boundaries to respect:
 | `cli.py` | Argument parsing, user-facing output | Contain measurement or orchestration logic |
 | `pipeline.py` | Run orchestration, phase sequencing, controls | Shell out to binaries directly |
 | `engine/llamacpp.py` | Every `subprocess` call to a llama.cpp binary | Know about the database or the CLI |
-| `measure/*` | Turning raw tool output into `Measurement` objects | Write to the database |
+| `measure/*` | Turning raw tool output into values with units and uncertainty | Write to the database |
 | `db/store.py` | All SQL | Contain domain logic or formatting |
 | `plots/`, `webui/` | Presentation | Compute a metric that isn't already stored |
 
@@ -115,9 +115,12 @@ These are specific to this project and override general convenience:
    that a tool already computed is a bug, not a simplification.
 3. **Every run records its full environment and parameters**, `--limit` above all. A
    limited run must be identifiable from the data alone, without the README.
-4. **Comparisons respect uncertainty.** Do not report one variant as beating another
-   when their intervals overlap. This applies to the Pareto code, the UI table, and any
-   prose in the README.
+4. **Never claim a significance you have not tested.** Quantix stores `stderr` and `n`
+   but does not act on them: rankings, Pareto frontiers and the results table all use
+   point estimates. So no code comment, UI string or README sentence may assert that one
+   variant *beats* another on a small margin — say what was measured, and leave the
+   reader to see the interval. If you ever add significance testing, this rule inverts
+   into the stronger one.
 5. **Do not change a metric's definition without changing its name.** Old rows in the
    database must keep meaning what they meant when they were written.
 6. **Raw tool output is kept**, registered in `artifacts`, so a parse can be revisited
@@ -137,7 +140,7 @@ in the terminal; the browser gets phase state and a short activity tail.
 
 ## Figures
 
-Figures are generated from the database, via `quantix export` or a direct query — never
+Figures are generated from the database, via `quantix db export` or a direct query — never
 from hand-entered numbers. Every figure carries a provenance footnote (machine, backend,
 llama.cpp commit, date, and whether the run was limited) through the existing
 `_save(..., footnote)` hook. A figure that could be screenshotted out of context must

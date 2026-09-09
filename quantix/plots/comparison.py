@@ -121,6 +121,7 @@ def _line_panel(
     scale: float = 1.0,
     baseline_rule: Optional[float] = None,
     y_format: Optional[str] = None,
+    log_y: bool = False,
 ) -> Optional[str]:
     """One line per family across the shared variant axis.
 
@@ -130,6 +131,9 @@ def _line_panel(
         baseline_rule: Draw a horizontal reference line at this y value, used
             to mark "same as the full-precision baseline".
         y_format: "percent" to suffix tick labels with %.
+        log_y: Use a log y-axis. KL divergence spans several orders of
+            magnitude across the ladder, and a linear axis flattens everything
+            but the worst variant into the baseline.
 
     Returns:
         The stem written, or None if no family had this measurement.
@@ -161,6 +165,8 @@ def _line_panel(
     _standard_spines(ax, left=False)
     ax.tick_params(labelsize=8.4, colors=INK_MUTED)
 
+    if log_y:
+        ax.set_yscale("log")
     if y_format == "percent":
         ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:,.0f}%"))
 
@@ -296,12 +302,43 @@ def cross05_quality_vs_size(by_family, colors, outdir):
     return "cross05_quality_vs_size"
 
 
+def cross06_kl_divergence(by_family, colors, outdir):
+    """Divergence per variant, one line per model.
+
+    The direct test of whether low-bit quantization hurts small models more:
+    the same quantization applied to different models, measured against each
+    model's own full-precision distribution.
+    """
+    return _line_panel(
+        by_family, colors, key="kld_mean",
+        title="KL divergence across models",
+        subtitle="Mean divergence from each model's own full-precision baseline · lower is better.",
+        ylabel="mean KLD (nats)", outdir=outdir, stem="cross06_kl_divergence",
+        footnote="Source: quantix measurement database · same corpus for every model in the run",
+        log_y=True,
+    )
+
+
+def cross07_top1_agreement(by_family, colors, outdir):
+    """Top-1 token agreement per variant, one line per model."""
+    return _line_panel(
+        by_family, colors, key="top1_agreement",
+        title="Top-1 token agreement across models",
+        subtitle="How often each variant still picks its baseline's most likely token.",
+        ylabel="agreement", outdir=outdir, stem="cross07_top1_agreement",
+        footnote="Source: quantix measurement database · 100% = identical top-1 choices",
+        scale=100.0, baseline_rule=100.0, y_format="percent",
+    )
+
+
 COMPARISON_FIGURES = [
     cross01_decode_throughput,
     cross02_decode_speedup,
     cross03_quality_retention,
     cross04_memory,
     cross05_quality_vs_size,
+    cross06_kl_divergence,
+    cross07_top1_agreement,
 ]
 
 
