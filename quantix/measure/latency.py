@@ -14,14 +14,21 @@ import urllib.request
 import numpy as np
 import psutil
 
-from ..config import DEFAULT_CTX_SIZE, DEFAULT_HOST, DEFAULT_NGL, DEFAULT_PORT, DEFAULT_REPETITIONS
+from ..config import (
+    DEFAULT_CTX_SIZE,
+    DEFAULT_HOST,
+    DEFAULT_LATENCY_TOKENS,
+    DEFAULT_NGL,
+    DEFAULT_PORT,
+    DEFAULT_REPETITIONS,
+)
 from ..engine.llamacpp import running_server
 
 # The default workload for a latency sample. Fixed rather than configurable so
 # numbers stay comparable across variants and runs; the prompt's content does
 # not matter, only that every variant is asked to do the same work.
 DEFAULT_PROMPT = "Write a short story about a robot learning to paint."
-DEFAULT_N_PREDICT = 128
+DEFAULT_N_PREDICT = DEFAULT_LATENCY_TOKENS
 
 # How often the RSS watcher thread samples the server process. Fast enough to
 # catch the peak during model load, cheap enough not to perturb the
@@ -138,7 +145,8 @@ def measure_latency_stats(
 
     Returns:
         A dict with ttft_median_ms, ttft_p95_ms, e2e_median_ms, and
-        peak_rss_mb (peak resident memory of the server process, in MiB).
+        peak_rss_mb (peak resident memory of the server process, in MiB, or
+        None if the process could not be sampled for the whole run).
 
     Raises:
         FileNotFoundError: If llama-server hasn't been built.
@@ -147,20 +155,36 @@ def measure_latency_stats(
     ttft_samples = []
     e2e_samples = []
     peak_rss = 0
+    sampled = 0
+    watcher_alive = True
     stop_watching = threading.Event()
 
     def _watch_rss(pid: int) -> None:
-        nonlocal peak_rss
+        """Track the server's peak RSS until asked to stop.
+
+        A failure to sample is *not* treated as "keep the peak so far": psutil
+        raises ZombieProcess (a NoSuchProcess subclass) on macOS for a live
+        process whose task info it cannot read, and swallowing that used to
+        leave the pre-load reading — about 1 MB — standing as the peak of a
+        multi-gigabyte server. Losing the ability to sample invalidates the
+        measurement, so it is reported as unmeasured rather than as a number
+        that looks plausible and is wrong.
+        """
+        nonlocal peak_rss, sampled, watcher_alive
         try:
             proc = psutil.Process(pid)
-            while not stop_watching.is_set():
+        except psutil.Error:
+            watcher_alive = False
+            return
+
+        while not stop_watching.is_set():
+            try:
                 peak_rss = max(peak_rss, proc.memory_info().rss)
-                stop_watching.wait(RSS_POLL_SECONDS)
-        except psutil.NoSuchProcess:
-            # The server exited from under us (a crash, or a teardown race on
-            # cancellation); keep whatever peak we observed rather than
-            # failing the whole measurement.
-            pass
+                sampled += 1
+            except psutil.Error:
+                watcher_alive = False
+                return
+            stop_watching.wait(RSS_POLL_SECONDS)
 
     with running_server(
         model, host, port, ctx_size, ngl, extra_args=("--no-cache-prompt",)
@@ -176,9 +200,13 @@ def measure_latency_stats(
             stop_watching.set()
             watcher.join(timeout=2)
 
+    # A peak is only meaningful if we were still watching when the last request
+    # finished; otherwise it is the high-water mark of however long we lasted.
+    peak_rss_mb = peak_rss / BYTES_PER_MIB if (watcher_alive and sampled) else None
+
     return {
         "ttft_median_ms": statistics.median(ttft_samples),
         "ttft_p95_ms": float(np.percentile(ttft_samples, 95)),
         "e2e_median_ms": statistics.median(e2e_samples),
-        "peak_rss_mb": peak_rss / BYTES_PER_MIB,
+        "peak_rss_mb": peak_rss_mb,
     }

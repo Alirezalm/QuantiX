@@ -59,6 +59,10 @@ DEFAULT_NGL = 99
 # llama-perplexity defaults. The context size is llama.cpp's own default for
 # perplexity work; chunks is kept modest because each one costs both time and
 # ~60 MB of saved logits during a KL-divergence run.
+# Tokens generated per latency sample. Fixed workload so variants are
+# compared on the same amount of work.
+DEFAULT_LATENCY_TOKENS = 128
+
 DEFAULT_PPL_CTX_SIZE = 512
 DEFAULT_PPL_CHUNKS = 32
 
@@ -165,3 +169,19 @@ def order_variants(variants) -> list[str]:
     order = ["F16", *QUANT_TYPES]
     known = [v for v in order if v in variants]
     return known + [v for v in variants if v not in order]
+
+
+# The directories Quantix writes to, and what each holds. Used by `quantix
+# storage`/`quantix clean` and by the web UI's Storage view, so both offer the
+# same set and neither can drift.
+#
+# The database is deliberately absent: losing every recorded measurement should
+# take deleting runs one at a time, not one sweep.
+STORAGE_CATEGORIES: dict[str, tuple[str, Path]] = {
+    "gguf": ("Quantized models", DEFAULT_GGUF_DIR),
+    "hf": ("Hugging Face checkouts", DEFAULT_MODELS_DIR),
+    "raw": ("Raw tool output", DEFAULT_RESULTS_DIR),
+    "logits": ("Saved logits", DEFAULT_LOGITS_DIR),
+    "figures": ("Figures", DEFAULT_FIGURES_DIR),
+    "processed": ("Exported CSVs", DEFAULT_PROCESSED_DIR),
+}

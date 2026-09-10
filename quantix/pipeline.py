@@ -8,7 +8,7 @@ database, and the summary CSVs are exported from those rows.
 
 import hashlib
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional, Sequence
 
@@ -29,17 +29,15 @@ from .config import (
     DEFAULT_REPETITIONS,
     DEFAULT_SEED,
     QUANT_TYPES,
-    model_family,
-    model_variant,
     order_variants,
 )
 from .catalog import ModelFile, baseline_for, discover_models, group_by_family
 from .db.store import Store
 from .engine.llamacpp import benchmark_model, quantize_model
 from .errors import PipelineCancelled, QuantixError
-from .export import SUMMARY_CSV_FIELDS, export_run_csv, rows_for_run
+from .export import _LEGACY_PROMPT_SIZES, export_run_csv, rows_for_run
 from .measure import latency as latency_measure
-from .measure import divergence, quality, size, throughput
+from .measure import divergence, quality, throughput
 
 # A progress sink: receives one structured event dict per pipeline milestone.
 # The CLI leaves it unset — its own console output *is* the progress display —
@@ -48,9 +46,6 @@ ProgressFn = Optional[Callable[[dict], None]]
 
 # Polled between steps so a caller (the web UI) can stop a long pipeline.
 CancelFn = Optional[Callable[[], bool]]
-
-# SUMMARY_CSV_FIELDS is imported from export.py, which owns the CSV format;
-# callers reaching for pipeline.SUMMARY_CSV_FIELDS still resolve it here.
 
 # The measurement phases `run_all` can put a model through, in run order.
 # Published in its pipeline_start event so a progress view can lay out a grid
@@ -318,6 +313,63 @@ def load_corpus(
 
 
 @dataclass
+class MeasurementOptions:
+    """Every knob the measurement phases take, in one place.
+
+    `run` used to drive each tool at its default and record those defaults as
+    though they had been chosen, which made the recorded parameters a claim
+    about configurability that did not exist. They are real settings now, and
+    what is recorded is what ran.
+
+    Grouped by the phase that reads them; `ngl` and `ctx_size` are shared
+    because the same values go to llama-bench, llama-server and
+    llama-perplexity, and letting them drift between phases within one run
+    would make the phases incomparable.
+    """
+
+    # throughput (llama-bench)
+    prompt_sizes: list[int] = field(default_factory=lambda: list(DEFAULT_PROMPT_SIZES))
+    gen_tokens: int = DEFAULT_GEN_TOKENS
+    repetitions: int = DEFAULT_REPETITIONS
+
+    # latency (llama-server, over HTTP)
+    latency_runs: int = DEFAULT_REPETITIONS
+    latency_tokens: int = latency_measure.DEFAULT_N_PREDICT
+
+    # perplexity / KL divergence (llama-perplexity)
+    corpus: Optional[CorpusSpec] = None
+
+    # task evaluations (lm-evaluation-harness)
+    limit: Optional[int] = None
+
+    # shared across every phase that loads a model
+    ngl: int = DEFAULT_NGL
+    ctx_size: int = DEFAULT_CTX_SIZE
+
+    def as_params(self) -> dict:
+        """The settings this run used, for `runs.params_json`."""
+        params = {
+            "throughput": {
+                "prompt_sizes": list(self.prompt_sizes),
+                "gen_tokens": self.gen_tokens,
+                "repetitions": self.repetitions,
+                "ngl": self.ngl,
+            },
+            "latency": {
+                "n_runs": self.latency_runs,
+                "n_predict": self.latency_tokens,
+                "prompt": latency_measure.DEFAULT_PROMPT,
+                "ctx_size": self.ctx_size,
+                "ngl": self.ngl,
+            },
+            "eval": {"limit": self.limit, "ctx_size": self.ctx_size, "ngl": self.ngl},
+        }
+        if self.corpus is not None:
+            params["corpus"] = self.corpus.as_params()
+        return params
+
+
+@dataclass
 class KldContext:
     """Saved baseline logits that one family's variants are compared against.
 
@@ -353,48 +405,6 @@ def _throughput_by_size(records: list[dict]) -> tuple[dict[int, float], dict[int
     prompt = {r["size"]: r["throughput"] for r in records if r["kind"] == "prompt"}
     generation = {r["size"]: r["throughput"] for r in records if r["kind"] == "generation"}
     return prompt, generation
-
-
-def _run_parameters(
-    selected: Sequence[str],
-    latency_runs: int,
-    limit: Optional[int],
-    grouped: dict[str, list[ModelFile]],
-    baselines: dict[str, ModelFile],
-) -> dict:
-    """Every setting this run will use, for `runs.params_json`.
-
-    run_all drives benchmark_model() and the measure helpers at their defaults,
-    so those defaults *are* this run's parameters and are recorded explicitly.
-    What llama-bench then resolves for itself (thread count, batch sizes) is
-    added under "realized" once the first benchmark reports it.
-    """
-    return {
-        "phases": list(selected),
-        "limit": limit,
-        "latency_runs": latency_runs,
-        "families": {
-            family: {
-                "variants": [m.variant for m in members],
-                "baseline": baselines[family].variant,
-            }
-            for family, members in grouped.items()
-        },
-        "benchmark": {
-            "prompt_sizes": list(DEFAULT_PROMPT_SIZES),
-            "gen_tokens": DEFAULT_GEN_TOKENS,
-            "repetitions": DEFAULT_REPETITIONS,
-            "ngl": DEFAULT_NGL,
-        },
-        "latency": {
-            "n_runs": latency_runs,
-            "n_predict": latency_measure.DEFAULT_N_PREDICT,
-            "prompt": latency_measure.DEFAULT_PROMPT,
-            "ctx_size": DEFAULT_CTX_SIZE,
-            "ngl": DEFAULT_NGL,
-        },
-        "eval": {"limit": limit, "ctx_size": DEFAULT_CTX_SIZE, "ngl": DEFAULT_NGL},
-    }
 
 
 def _resolve_corpus_phases(
@@ -500,6 +510,32 @@ def _csv_targets(
     return {family: DEFAULT_PROCESSED_DIR / f"{family}.csv" for family in grouped}
 
 
+def _run_parameters(
+    selected: Sequence[str],
+    options: MeasurementOptions,
+    grouped: dict[str, list[ModelFile]],
+    baselines: dict[str, ModelFile],
+) -> dict:
+    """Everything this run was invoked with, for `runs.params_json`.
+
+    The per-phase settings come from `options`, so what is recorded is what the
+    tools were actually given rather than the defaults they happen to have.
+    """
+    return {
+        "phases": list(selected),
+        "limit": options.limit,
+        "latency_runs": options.latency_runs,
+        "families": {
+            family: {
+                "baseline": baselines[family].variant,
+                "variants": [m.variant for m in members],
+            }
+            for family, members in grouped.items()
+        },
+        **options.as_params(),
+    }
+
+
 def run_all(
     latency_runs: int = DEFAULT_REPETITIONS,
     limit: Optional[int] = None,
@@ -514,6 +550,12 @@ def run_all(
     corpus: Optional[Path] = None,
     ppl_chunks: int = DEFAULT_PPL_CHUNKS,
     ppl_ctx_size: int = DEFAULT_PPL_CTX_SIZE,
+    prompt_sizes: Optional[Sequence[int]] = None,
+    gen_tokens: int = DEFAULT_GEN_TOKENS,
+    repetitions: int = DEFAULT_REPETITIONS,
+    latency_tokens: int = latency_measure.DEFAULT_N_PREDICT,
+    ngl: int = DEFAULT_NGL,
+    ctx_size: int = DEFAULT_CTX_SIZE,
 ) -> list[Path]:
     """Measure every variant of every model family, writing one CSV per family.
 
@@ -540,6 +582,12 @@ def run_all(
             Defaults to data/calibration.txt.
         ppl_chunks: Chunks of the corpus to score.
         ppl_ctx_size: Tokens per chunk.
+        prompt_sizes: Prompt lengths for the throughput phase (llama-bench -p).
+        gen_tokens: Tokens generated per throughput test (-n).
+        repetitions: Repetitions per throughput test (-r).
+        latency_tokens: Tokens generated per latency sample.
+        ngl: Layers offloaded to the GPU, for every phase that loads a model.
+        ctx_size: Context size for the latency, MMLU and GSM8K phases.
 
     Returns:
         The CSV paths written, one per family, in family order.
@@ -587,6 +635,20 @@ def run_all(
     if limit is not None and {"mmlu", "gsm8k"} & set(selected):
         console.notice(f"Quality evals capped at {limit} example(s)/subject (smoke-test mode).")
 
+    # The flat CSV has columns only for the conventional sizes. Everything
+    # measured reaches the database either way, but a reader looking at the CSV
+    # would otherwise just see empty throughput columns and assume a failure.
+    if "throughput" in selected:
+        orphaned = [p for p in (prompt_sizes or DEFAULT_PROMPT_SIZES)
+                    if p not in _LEGACY_PROMPT_SIZES]
+        if orphaned or gen_tokens != DEFAULT_GEN_TOKENS:
+            console.notice(
+                "Non-standard throughput sizes: the CSV has columns only for "
+                f"pp{'/pp'.join(str(p) for p in _LEGACY_PROMPT_SIZES)} and "
+                f"tg{DEFAULT_GEN_TOKENS}. Everything measured is in the database; "
+                "query it or use `quantix db show` for the rest."
+            )
+
     environment = provenance.capture(_version())
     console.detail(f"     {environment.summary()}")
 
@@ -609,9 +671,18 @@ def run_all(
         provenance=environment.summary(),
     )
 
-    params = _run_parameters(selected, latency_runs, limit, grouped, baselines)
-    if corpus_spec is not None:
-        params["corpus"] = corpus_spec.as_params()
+    options = MeasurementOptions(
+        prompt_sizes=list(prompt_sizes) if prompt_sizes else list(DEFAULT_PROMPT_SIZES),
+        gen_tokens=gen_tokens,
+        repetitions=repetitions,
+        latency_runs=latency_runs,
+        latency_tokens=latency_tokens,
+        corpus=corpus_spec,
+        limit=limit,
+        ngl=ngl,
+        ctx_size=ctx_size,
+    )
+    params = _run_parameters(selected, options, grouped, baselines)
 
     with Store.open(db_path or DEFAULT_DB_PATH) as store:
         run_id = store.create_run(**environment.as_columns(), params=params, label=label)
@@ -634,8 +705,8 @@ def run_all(
 
         try:
             _measure_families(
-                store, run_id, grouped, baselines, selected, latency_runs, limit,
-                params, on_progress, should_cancel, corpus_spec,
+                store, run_id, grouped, baselines, selected, options,
+                params, on_progress, should_cancel,
             )
         except PipelineCancelled:
             store.finish_run(run_id, "cancelled")
@@ -697,12 +768,10 @@ def _measure_families(
     grouped: dict[str, list[ModelFile]],
     baselines: dict[str, ModelFile],
     selected: Sequence[str],
-    latency_runs: int,
-    limit: Optional[int],
+    options: MeasurementOptions,
     params: dict,
     on_progress: ProgressFn,
     should_cancel: CancelFn,
-    corpus: Optional[CorpusSpec] = None,
 ) -> None:
     """Measure every variant of every family, writing each value as it lands.
 
@@ -723,17 +792,16 @@ def _measure_families(
     for family, members in grouped.items():
         baseline = baselines[family]
         kld = None
-        if "kld" in selected and corpus is not None:
+        if "kld" in selected and options.corpus is not None:
             kld = _prepare_family_logits(
-                store, run_id, family, baseline, members, corpus, state,
+                store, run_id, family, baseline, members, options, state,
             )
         try:
             for model in members:
                 index += 1
                 _measure_one_model(
                     store, run_id, model, baseline, family, index, total, selected,
-                    latency_runs, limit, params, state, on_progress, should_cancel,
-                    corpus, kld,
+                    options, params, state, on_progress, should_cancel, kld,
                 )
         finally:
             if kld is not None:
@@ -746,7 +814,7 @@ def _prepare_family_logits(
     family: str,
     baseline: ModelFile,
     members: Sequence[ModelFile],
-    corpus: CorpusSpec,
+    options: MeasurementOptions,
     state: dict,
 ) -> Optional[KldContext]:
     """Write the family baseline's logits, and record its perplexity.
@@ -766,9 +834,11 @@ def _prepare_family_logits(
     console.step(f"  -> saving {family} baseline logits ({baseline.variant})...")
     step_start = time.monotonic()
 
+    corpus = options.corpus
     metrics = divergence.save_base_logits(
         str(baseline.path), corpus.path, logits_file, logfile,
         ctx_size=corpus.ctx_size, chunks=corpus.chunks, seed=corpus.seed,
+        ngl=options.ngl,
     )
 
     model_id = store.upsert_model(
@@ -819,6 +889,17 @@ def _store_metrics(
         )
 
 
+def _rss_text(latency: dict) -> str:
+    """Describe peak memory, or say it could not be sampled.
+
+    None here means the OS stopped letting us read the server's task info
+    mid-run — see measure_latency_stats. Printing "0 MB" would read as a
+    measurement.
+    """
+    peak = latency.get("peak_rss_mb")
+    return f"peak RSS {peak:,.0f} MB" if peak is not None else "peak RSS unavailable"
+
+
 def _measure_one_model(
     store: Store,
     run_id: int,
@@ -828,13 +909,11 @@ def _measure_one_model(
     index: int,
     total: int,
     selected: Sequence[str],
-    latency_runs: int,
-    limit: Optional[int],
+    options: MeasurementOptions,
     params: dict,
     state: dict,
     on_progress: ProgressFn,
     should_cancel: CancelFn,
-    corpus: Optional[CorpusSpec] = None,
     kld: Optional[KldContext] = None,
 ) -> None:
     """Put one GGUF through the selected phases, recording every result.
@@ -868,7 +947,12 @@ def _measure_one_model(
         # Name the output per family so two models' benchmarks cannot collide
         # on a shared variant tag.
         bench_file = benchmark_model(
-            gguf_file, outfile=DEFAULT_RESULTS_DIR / f"{family}_{variant}_bench.json"
+            gguf_file,
+            prompt_sizes=options.prompt_sizes,
+            gen_tokens=options.gen_tokens,
+            repetitions=options.repetitions,
+            ngl=options.ngl,
+            outfile=DEFAULT_RESULTS_DIR / f"{family}_{variant}_bench.json",
         )
         records = throughput.parse_bench_file(str(bench_file))
         store.add_artifact(run_id, "bench_json", str(bench_file), model_id)
@@ -918,11 +1002,14 @@ def _measure_one_model(
         _check_cancelled(should_cancel)
 
     if "latency" in selected:
-        console.step(f"  -> latency/memory profile ({latency_runs} requests)...")
+        console.step(f"  -> latency/memory profile ({options.latency_runs} requests)...")
         _emit(on_progress, "phase_start", index=index, variant=variant,
               family=family, phase="latency")
         step_start = time.monotonic()
-        latency = latency_measure.measure_latency_stats(str(gguf_file), n_runs=latency_runs)
+        latency = latency_measure.measure_latency_stats(
+            str(gguf_file), n_runs=options.latency_runs,
+            n_predict=options.latency_tokens, ctx_size=options.ctx_size, ngl=options.ngl,
+        )
         for metric, key, unit in (
             ("ttft_p50", "ttft_median_ms", "ms"),
             ("ttft_p95", "ttft_p95_ms", "ms"),
@@ -932,19 +1019,20 @@ def _measure_one_model(
             state["seq"] += 1
             store.add_measurement(
                 run_id=run_id, model_id=model_id, phase="latency", metric=metric,
-                value=latency[key], n=latency_runs, unit=unit, seq=state["seq"],
+                value=latency[key], n=options.latency_runs, unit=unit, seq=state["seq"],
             )
         console.detail(
             f"     done in {time.monotonic() - step_start:.1f}s "
-            f"(TTFT median {latency['ttft_median_ms']:.0f}ms, peak RSS {latency['peak_rss_mb']:.0f}MB)"
+            f"(TTFT median {latency['ttft_median_ms']:.0f}ms, {_rss_text(latency)})"
         )
         _emit(
             on_progress, "phase_done", index=index, variant=variant, family=family,
             phase="latency", seconds=time.monotonic() - step_start,
-            detail=f"TTFT {latency['ttft_median_ms']:,.0f} ms · {latency['peak_rss_mb']:,.0f} MB peak",
+            detail=f"TTFT {latency['ttft_median_ms']:,.0f} ms · {_rss_text(latency)}",
         )
         _check_cancelled(should_cancel)
 
+    corpus = options.corpus
     if "perplexity" in selected and corpus is not None:
         console.step("  -> perplexity...")
         _emit(on_progress, "phase_start", index=index, variant=variant,
@@ -954,6 +1042,7 @@ def _measure_one_model(
         metrics = divergence.measure_perplexity(
             str(gguf_file), corpus.path, logfile,
             ctx_size=corpus.ctx_size, chunks=corpus.chunks, seed=corpus.seed,
+            ngl=options.ngl,
         )
         store.add_artifact(run_id, "ppl_log", str(logfile), model_id)
         _store_metrics(store, run_id, model_id, metrics,
@@ -990,6 +1079,7 @@ def _measure_one_model(
             metrics = divergence.measure_divergence(
                 str(gguf_file), corpus.path, kld.logits_file, logfile,
                 ctx_size=corpus.ctx_size, chunks=corpus.chunks, seed=corpus.seed,
+                ngl=options.ngl,
             )
             store.add_artifact(run_id, "kld_log", str(logfile), model_id)
             # Perplexity falls out of the same pass, so it is stored under the
@@ -1022,11 +1112,15 @@ def _measure_one_model(
         _emit(on_progress, "phase_start", index=index, variant=variant,
               family=family, phase=phase)
         step_start = time.monotonic()
-        score = measure_fn(str(gguf_file), limit=limit)
+        score = measure_fn(
+            str(gguf_file), limit=options.limit,
+            ctx_size=options.ctx_size, ngl=options.ngl,
+        )
         state["seq"] += 1
         store.add_measurement(
             run_id=run_id, model_id=model_id, phase=phase, metric=metric,
-            value=score, unit="ratio", params={"limit": limit}, seq=state["seq"],
+            value=score, unit="ratio", params={"limit": options.limit},
+            seq=state["seq"],
         )
         console.detail(
             f"     done in {time.monotonic() - step_start:.1f}s ({noun} {score:.1%})"

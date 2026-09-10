@@ -9,418 +9,153 @@
 <body>
 
 <header class="topbar">
-  <div class="brand">
-    <span class="logo" aria-hidden="true">Q</span>
-    <div>
-      <h1>Quantix</h1>
-      <p class="tagline">Quantization analysis for llama.cpp</p>
-    </div>
-  </div>
-  <div id="env-chips" class="chips" aria-label="Environment status"></div>
+  <div class="brand">Quantix<em>compression benchmarking</em></div>
+  <div class="env" id="env"></div>
+  <button class="job" id="job" hidden></button>
 </header>
 
 <nav class="tabs" role="tablist">
-  <button class="tab is-active" role="tab" data-tab="models">Models</button>
+  <button class="tab is-on" role="tab" data-tab="models">Models</button>
   <button class="tab" role="tab" data-tab="measure">Measure</button>
   <button class="tab" role="tab" data-tab="results">Results</button>
-  <button class="tab" role="tab" data-tab="runs">Runs</button>
-  <button class="tab" role="tab" data-tab="figures">Figures</button>
-  <button class="tab" role="tab" data-tab="serve">Serve</button>
 </nav>
 
 <main>
-  <!-- ================================================================== -->
-  <!-- Models: get a base model on disk, then fan it out into variants.    -->
-  <!-- ================================================================== -->
-  <section class="panel is-active" data-panel="models">
 
-    <ol class="flow" aria-label="How a comparison is built">
-      <li><strong>Download</strong> a Hugging Face checkout</li>
-      <li><strong>Convert</strong> it to a full-precision GGUF</li>
-      <li><strong>Quantize</strong> that base into variants</li>
-      <li><strong>Measure</strong> and compare them</li>
-    </ol>
-
+<!-- ============================ MODELS ============================ -->
+<section class="panel is-on" data-panel="models">
+  <div class="grid-2">
     <div class="card">
-      <h2>1 · Download from Hugging Face</h2>
-      <p class="hint">Fetches a repo into <code>models/hf/&lt;name&gt;</code> with the <code>hf</code> CLI.</p>
+      <h2>Add a model</h2>
+      <p class="hint">Pull a checkout from the Hub, then convert it to GGUF.</p>
       <div class="row">
-        <label class="field grow">
-          <span>Repo ID</span>
-          <input id="dl-model-id" type="text" placeholder="meta-llama/Llama-3.2-1B-Instruct" spellcheck="false">
-        </label>
-        <label class="field">
-          <span>Revision <em>optional</em></span>
-          <input id="dl-revision" type="text" placeholder="main" spellcheck="false">
-        </label>
-        <button class="btn filled" id="dl-start">Download</button>
+        <input id="hub-id" type="text" placeholder="meta-llama/Llama-3.2-1B-Instruct">
+        <button class="btn primary" id="hub-download">Download</button>
       </div>
+      <div id="hf-list" class="stack"></div>
     </div>
 
     <div class="card">
-      <h2>2 · Convert to GGUF</h2>
-      <p class="hint">
-        Convert a checkout at full precision — that file becomes the base every
-        variant is quantized from, and the baseline every result is measured against.
-      </p>
-      <div id="hf-list" class="list"></div>
-    </div>
-
-    <div class="card wide">
-      <h2>3 · Quantize the base</h2>
-      <p class="hint">
-        Only the full-precision base can be quantized. A quantized file has already
-        lost the weights a second pass would need, so re-quantizing one produces a
-        worse model than going back to the base — the derived variants below are
-        read-only for that reason.
-      </p>
-      <div id="gguf-base-list" class="list"></div>
-      <h3 class="subhead">Derived variants</h3>
-      <div id="gguf-derived-list" class="list"></div>
-    </div>
-  </section>
-
-  <!-- ================================================================== -->
-  <!-- Measure: pick metrics, run the pipeline.                            -->
-  <!-- ================================================================== -->
-  <section class="panel" data-panel="measure">
-    <div class="card accent wide">
-      <h2>Measurement run</h2>
-      <p class="hint">
-        Puts every GGUF in <code>models/gguf</code> through the measurements you pick
-        below. Models are grouped into families — one underlying model, several
-        quantizations — and each family is measured against its own full-precision
-        baseline and written to its own CSV. Deselecting a measurement skips it
-        entirely; its columns are written empty, so the CSV still loads everywhere.
-      </p>
-
-      <!-- Only rendered when more than one model family is on disk; a single
-           model needs no chooser. -->
-      <fieldset class="family-picker" id="family-picker" hidden>
-        <legend>Which models</legend>
-      </fieldset>
-
-      <fieldset class="metric-picker" id="phase-picker">
-        <legend>What to measure</legend>
-      </fieldset>
-
+      <h2>Serve</h2>
+      <p class="hint">Run one variant behind an HTTP endpoint.</p>
       <div class="row">
-        <label class="field">
-          <span>Latency samples</span>
-          <input id="run-latency-runs" type="number" min="1" value="10">
-        </label>
-        <label class="field">
-          <span>Eval limit <em>blank = full</em></span>
-          <input id="run-limit" type="number" min="1" placeholder="full dataset">
-        </label>
-        <label class="field">
-          <span>PPL chunks <em>~60 MB logits each</em></span>
-          <input id="run-ppl-chunks" type="number" min="1" value="32">
-        </label>
-        <label class="field">
-          <span>PPL context <em>tokens/chunk</em></span>
-          <input id="run-ppl-ctx" type="number" min="64" value="512">
-        </label>
-        <div class="field grow">
-          <span>Estimated scope</span>
-          <output id="run-scope" class="scope"></output>
-        </div>
-        <button class="btn filled" id="run-start">Start run</button>
+        <select id="serve-model"></select>
+        <input id="serve-port" type="number" value="8080" title="Port">
+        <button class="btn" id="serve-start">Start</button>
+        <button class="btn danger" id="serve-stop" hidden>Stop</button>
       </div>
-      <div class="row">
-        <label class="field grow">
-          <span>Calibration corpus <em>perplexity &amp; KL divergence</em></span>
-          <input id="run-corpus" type="text" placeholder="data/calibration.txt">
-        </label>
-        <label class="field grow">
-          <span>Run label <em>optional</em></span>
-          <input id="run-label" type="text" placeholder="e.g. before kernel upgrade">
-        </label>
-      </div>
-      <div class="row filter-row">
-        <div class="field grow">
-          <span>Variants <em>click to exclude</em></span>
-          <div id="run-variant-filter" class="variant-filter"></div>
-        </div>
-      </div>
-
-      <p class="hint compact">
-        Perplexity and KL divergence score every variant on a fixed calibration
-        corpus at <code>data/calibration.txt</code>. Without one those two
-        measurements are unavailable — the numbers only compare between models
-        scored on the same text, so Quantix will not substitute its own.
-      </p>
-      <p class="warn" id="run-warning"></p>
+      <div id="serve-state" class="state"></div>
     </div>
+  </div>
 
-    <div class="card wide">
-      <h2>Throughput benchmark only</h2>
-      <p class="hint">
-        llama-bench on its own, written to <code>results/raw/&lt;variant&gt;_bench.json</code>.
-        Use it to re-measure throughput without touching the quality evals.
-      </p>
-      <div class="row">
-        <label class="field">
-          <span>Prompt sizes</span>
-          <input id="bench-prompt-sizes" type="text" value="128,512,2048" spellcheck="false">
-        </label>
-        <label class="field">
-          <span>Generated tokens</span>
-          <input id="bench-gen-tokens" type="number" min="1" value="128">
-        </label>
-        <label class="field">
-          <span>Repetitions</span>
-          <input id="bench-reps" type="number" min="1" value="10">
-        </label>
-        <label class="field">
-          <span>GPU layers</span>
-          <input id="bench-ngl" type="number" min="0" value="99">
-        </label>
+  <div id="families" class="stack"></div>
+</section>
+
+<!-- ============================ MEASURE =========================== -->
+<section class="panel" data-panel="measure">
+  <div class="card">
+    <h2>What to measure</h2>
+    <div id="phase-picker" class="chips"></div>
+    <div class="split">
+      <div>
+        <label class="lbl">Models</label>
+        <div id="family-picker" class="chips"></div>
       </div>
-      <div class="row">
-        <label class="field grow">
-          <span>Model</span>
-          <select id="bench-model"></select>
-        </label>
-        <button class="btn" id="bench-one">Benchmark selected</button>
-        <button class="btn" id="bench-all">Benchmark all</button>
+      <div>
+        <label class="lbl">Variants <em>click to exclude</em></label>
+        <div id="variant-picker" class="chips"></div>
       </div>
     </div>
-  </section>
+  </div>
 
-  <!-- ================================================================== -->
-  <!-- Results: charts, the summary table, and the raw llama-bench JSON.   -->
-  <!-- ================================================================== -->
-  <section class="panel" data-panel="results">
+  <div class="card">
+    <h2>Options <em id="opt-summary"></em></h2>
+    <div class="opts" id="opts"></div>
+  </div>
 
-    <!-- One filter row, above everything it scopes. -->
-    <div class="card wide toolbar">
-      <div class="row">
-        <label class="field grow">
-          <span>Summary CSV</span>
-          <select id="summary-select"></select>
-        </label>
-        <button class="btn" id="summary-download">Download</button>
-        <label class="btn" for="summary-upload-input">Upload</label>
-        <input id="summary-upload-input" type="file" accept=".csv" hidden>
-        <button class="btn filled" id="plot-start">Generate figures</button>
-      </div>
-      <div class="row filter-row">
-        <div class="field grow">
-          <span>Variants shown <em>click to hide</em></span>
-          <div id="variant-filter" class="variant-filter"></div>
-        </div>
-      </div>
-      <p class="hint compact" id="summary-meta"></p>
+  <div class="card start-card">
+    <div class="scope" id="scope"></div>
+    <button class="btn primary lg" id="start">Start run</button>
+  </div>
+
+  <div class="card" id="progress-card" hidden>
+    <h2>Progress <em id="progress-sub"></em></h2>
+    <div id="progress"></div>
+    <div class="row end">
+      <button class="btn danger" id="cancel">Stop</button>
     </div>
+  </div>
+</section>
 
-    <!-- Provenance for the loaded summary: which machine, which llama.cpp build,
-         and whether the evaluation was capped. A number without this is not
-         reproducible, so it sits above the results rather than behind a click. -->
-    <div class="card wide run-header" id="run-header" hidden></div>
-
-    <nav class="subtabs wide" role="tablist" aria-label="Results view">
-      <button class="subtab is-active" role="tab" data-view="charts">Charts</button>
-      <button class="subtab" role="tab" data-view="table">Table</button>
-      <button class="subtab" role="tab" data-view="raw">Raw runs</button>
-    </nav>
-
-    <!-- ---- charts ---------------------------------------------------- -->
-    <div class="view is-active wide" data-view="charts">
-      <div id="stat-tiles" class="stat-tiles"></div>
-      <div id="chart-grid" class="chart-grid"></div>
+<!-- ============================ RESULTS =========================== -->
+<section class="panel" data-panel="results">
+  <div class="card head-card">
+    <div class="row">
+      <select id="run-picker" class="grow"></select>
+      <button class="btn" id="run-plot">Figures</button>
+      <button class="btn" id="run-export">Export CSV</button>
+      <button class="btn danger" id="run-delete">Delete</button>
     </div>
+    <div id="prov" class="prov"></div>
+    <div id="checks" class="stack tight"></div>
+  </div>
 
-    <!-- ---- table ----------------------------------------------------- -->
-    <div class="view wide" data-view="table">
-      <div class="card">
-        <h2>Measurements</h2>
-        <p class="hint">
-          Every column of the loaded summary. Empty cells are measurements the run
-          skipped; F16 is the baseline for every ratio and retention figure.
-        </p>
-        <div class="table-scroll">
-          <table id="summary-table" class="data"></table>
-        </div>
-      </div>
+  <div class="card chart-card">
+    <div class="chart-bar">
+      <label class="pick"><span>Y</span><select id="axis-y"></select></label>
+      <label class="pick"><span>X</span><select id="axis-x"></select></label>
+      <label class="toggle"><input type="checkbox" id="log-y"><span>log Y</span></label>
+      <div class="legend" id="legend"></div>
     </div>
+    <div id="chart" class="chart"></div>
+    <p class="hint" id="chart-note"></p>
+  </div>
 
-    <!-- ---- raw llama-bench JSON -------------------------------------- -->
-    <div class="view wide" data-view="raw">
-      <div class="card">
-        <h2>Benchmark runs</h2>
-        <p class="hint">
-          One row per <code>results/raw/*_bench.json</code> — the raw llama-bench
-          output the throughput columns are derived from.
-        </p>
-        <div class="row">
-          <button class="btn small" id="raw-refresh">Refresh</button>
-        </div>
-        <div id="raw-env" class="env-strip"></div>
-        <div class="table-scroll">
-          <table id="raw-runs-table" class="data"></table>
-        </div>
-      </div>
-
-      <div class="card">
-        <h2>Individual test rows</h2>
-        <p class="hint">
-          Each timed test inside those files. <strong>CV</strong> is the coefficient of
-          variation across repetitions — under about 2% the machine was quiet and the
-          mean is trustworthy; well above it, something else was competing for the GPU.
-        </p>
-        <div class="table-scroll">
-          <table id="raw-tests-table" class="data"></table>
-        </div>
-      </div>
+  <div class="card">
+    <div class="row between">
+      <h2>Measurements</h2>
+      <span class="hint" id="table-note"></span>
     </div>
-  </section>
+    <div class="scroll"><table id="table" class="data"></table></div>
+  </div>
 
-  <!-- ================================================================== -->
-  <!-- Figures: the publication-quality matplotlib output.                 -->
-  <!-- ================================================================== -->
-  <!-- ================================================================== -->
-  <!-- Runs: the measurement database. Every recorded run, what produced   -->
-  <!-- it, and what it measured.                                           -->
-  <!-- ================================================================== -->
-  <section class="panel" data-panel="runs">
-    <div class="card wide">
-      <h2>Recorded runs</h2>
-      <p class="hint">
-        Every measurement Quantix has taken, with the machine, backend, llama.cpp
-        build and parameters behind it. CSVs are exported from here — the database
-        is the source of truth, not the other way round.
-      </p>
-      <div class="row">
-        <button class="btn" id="runs-refresh">Refresh</button>
-        <label class="btn" for="runs-import-input">Import a summary CSV</label>
-        <input id="runs-import-input" type="file" accept=".csv" hidden>
-      </div>
-    </div>
+  <details class="card">
+    <summary>Figures <em id="fig-count"></em></summary>
+    <div id="figures" class="figures"></div>
+  </details>
 
-    <div class="card wide">
-      <div class="table-scroll">
-        <table id="runs-table" class="data"></table>
-      </div>
-    </div>
+  <details class="card">
+    <summary>Storage</summary>
+    <div class="scroll"><table id="storage" class="data"></table></div>
+  </details>
+</section>
 
-    <div class="card wide run-detail" id="run-detail" hidden></div>
-  </section>
-
-  <section class="panel" data-panel="figures">
-    <div class="card wide">
-      <h2>Publication figures</h2>
-      <p class="hint">
-        Rendered into <code>results/figures</code> for papers and slides. Click any
-        figure to open it full-screen, where the scroll wheel zooms and dragging pans.
-        A run covering several models also produces a <strong>Model comparison</strong>
-        set that puts them on shared axes — that is where cross-model questions get
-        answered. The Charts view has the same per-model data live.
-      </p>
-      <div class="row">
-        <button class="btn" id="figures-refresh">Refresh</button>
-      </div>
-      <div id="figure-groups" class="chips" hidden></div>
-    </div>
-    <p class="hint compact wide" id="figure-group-note"></p>
-    <div id="figure-grid" class="figure-grid wide"></div>
-  </section>
-
-  <!-- ================================================================== -->
-  <section class="panel" data-panel="serve">
-    <div class="card">
-      <h2>Serve a model</h2>
-      <p class="hint">
-        Runs llama-server in the background so you can send it requests
-        (OpenAI-compatible <code>/v1/completions</code>, plus llama.cpp's own <code>/completion</code>).
-      </p>
-      <div class="row">
-        <label class="field grow">
-          <span>Model</span>
-          <select id="serve-model"></select>
-        </label>
-        <label class="field">
-          <span>Host</span>
-          <input id="serve-host" type="text" value="127.0.0.1" spellcheck="false">
-        </label>
-        <label class="field">
-          <span>Port</span>
-          <input id="serve-port" type="number" value="8080">
-        </label>
-      </div>
-      <div class="row">
-        <label class="field">
-          <span>Context size</span>
-          <input id="serve-ctx" type="number" value="4096">
-        </label>
-        <label class="field">
-          <span>Slots</span>
-          <input id="serve-parallel" type="number" value="1">
-        </label>
-        <label class="field">
-          <span>GPU layers</span>
-          <input id="serve-ngl" type="number" value="99">
-        </label>
-        <label class="check">
-          <input id="serve-cache" type="checkbox">
-          <span>Prompt caching</span>
-        </label>
-      </div>
-      <div class="row">
-        <button class="btn filled" id="serve-start">Start server</button>
-        <button class="btn" id="serve-stop">Stop server</button>
-      </div>
-      <div id="serve-status" class="serve-status"></div>
-    </div>
-  </section>
 </main>
 
-<!-- Full-screen viewer: a live chart, or a figure with wheel-zoom and drag-pan -->
-<div id="viewer" class="viewer is-hidden" role="dialog" aria-modal="true" aria-labelledby="viewer-title" hidden>
-  <div class="viewer-head">
-    <div>
-      <strong id="viewer-title"></strong>
-      <span id="viewer-sub" class="viewer-sub"></span>
-    </div>
-    <div class="viewer-actions">
-      <div id="viewer-zoom" class="zoom-controls" hidden>
-        <button class="btn small" data-zoom="out" aria-label="Zoom out">−</button>
-        <output id="viewer-scale" class="mono">100%</output>
-        <button class="btn small" data-zoom="in" aria-label="Zoom in">+</button>
-        <button class="btn small ghost" data-zoom="reset">Fit</button>
-      </div>
-      <a id="viewer-download" class="btn small" hidden download>PDF</a>
-      <button class="btn small ghost" id="viewer-close" aria-label="Close">Close</button>
+<div id="toasts" class="toasts"></div>
+
+<div id="confirm" class="modal" hidden>
+  <div class="modal-box">
+    <h3 id="confirm-title"></h3>
+    <p id="confirm-body"></p>
+    <ul id="confirm-list"></ul>
+    <p class="danger-text">This cannot be undone.</p>
+    <div class="row end">
+      <button class="btn" id="confirm-no">Cancel</button>
+      <button class="btn danger" id="confirm-yes">Delete</button>
     </div>
   </div>
-  <div id="viewer-stage" class="viewer-stage"></div>
 </div>
 
-<!-- Job progress dock: visible whenever a job is running or has just ended -->
-<aside id="dock" class="dock is-hidden" aria-live="polite">
-  <div class="dock-head">
-    <div class="dock-title">
-      <span id="dock-spinner" class="spinner" aria-hidden="true"></span>
-      <div>
-        <strong id="dock-name">Idle</strong>
-        <span id="dock-sub" class="dock-sub"></span>
-      </div>
+<div id="lightbox" class="modal" hidden>
+  <div class="lightbox-inner">
+    <div class="row between lightbox-head">
+      <strong id="lightbox-title"></strong>
+      <button class="btn" id="lightbox-close">Close</button>
     </div>
-    <div class="dock-actions">
-      <span id="dock-elapsed" class="mono"></span>
-      <button class="btn small" id="dock-cancel" title="Cancellation lands after the current step finishes">Stop</button>
-      <button class="btn small ghost" id="dock-dismiss">Dismiss</button>
-    </div>
+    <img id="lightbox-img" alt="">
   </div>
-  <div class="bar"><div id="dock-bar" class="bar-fill"></div></div>
-  <div id="dock-body" class="dock-body"></div>
-  <details id="dock-recent-wrap" class="recent">
-    <summary>Recent activity</summary>
-    <ol id="dock-recent" class="recent-lines mono"></ol>
-  </details>
-</aside>
-
-<div id="toasts" class="toasts" aria-live="assertive"></div>
+</div>
 
 <script src="/charts.js"></script>
 <script src="/app.js"></script>

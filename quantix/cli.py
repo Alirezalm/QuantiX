@@ -6,6 +6,7 @@ QuantixError into a red message and an exit code, which is why the layers
 below it never need to import Typer.
 """
 
+import shutil
 import sys
 from pathlib import Path
 from typing import List, Optional
@@ -16,6 +17,7 @@ from . import console
 from .config import (
     DEFAULT_CORPUS_PATH,
     DEFAULT_GGUF_DIR,
+    DEFAULT_LATENCY_TOKENS,
     DEFAULT_CTX_SIZE,
     DEFAULT_DB_PATH,
     DEFAULT_GEN_TOKENS,
@@ -28,6 +30,7 @@ from .config import (
     DEFAULT_PROCESSED_DIR,
     DEFAULT_PROMPT_SIZES,
     DEFAULT_REPETITIONS,
+    STORAGE_CATEGORIES,
     GGUFOutType,
     QuantType,
 )
@@ -180,8 +183,33 @@ def serve(
 
 @app.command(name="run")
 def run_command(
+    prompt_sizes: str = typer.Option(
+        ",".join(str(p) for p in DEFAULT_PROMPT_SIZES),
+        "--prompt-sizes",
+        help="Comma-separated prompt lengths for the throughput phase.",
+    ),
+    gen_tokens: int = typer.Option(
+        DEFAULT_GEN_TOKENS, "--gen-tokens", "-n",
+        help="Tokens generated per throughput test.",
+    ),
+    repetitions: int = typer.Option(
+        DEFAULT_REPETITIONS, "--repetitions", "-r",
+        help="Repetitions per throughput test.",
+    ),
     latency_runs: int = typer.Option(
         DEFAULT_REPETITIONS, "--latency-runs", help="Number of latency samples per model."
+    ),
+    latency_tokens: int = typer.Option(
+        DEFAULT_LATENCY_TOKENS, "--latency-tokens",
+        help="Tokens generated per latency sample.",
+    ),
+    ngl: int = typer.Option(
+        DEFAULT_NGL, "--ngl",
+        help="Layers offloaded to the GPU, for every phase that loads a model.",
+    ),
+    ctx_size: int = typer.Option(
+        DEFAULT_CTX_SIZE, "--ctx-size", "-c",
+        help="Context size for the latency, MMLU and GSM8K phases.",
     ),
     limit: Optional[int] = typer.Option(
         None,
@@ -256,6 +284,9 @@ def run_command(
         phases=phase or None, db_path=db, label=label,
         families=family or None, variants=variant or None,
         corpus=corpus, ppl_chunks=ppl_chunks, ppl_ctx_size=ppl_ctx_size,
+        prompt_sizes=[int(p) for p in prompt_sizes.split(",") if p.strip()],
+        gen_tokens=gen_tokens, repetitions=repetitions,
+        latency_tokens=latency_tokens, ngl=ngl, ctx_size=ctx_size,
     )
 
 
@@ -318,6 +349,94 @@ def models(
                 f"  {model.variant:<10} {model.size_bytes / 1_000_000:>10.1f} "
                 f"{ratio:>6.2f}x  {model.path}"
             )
+
+
+def _tree_size(root: Path) -> tuple[int, int]:
+    """Return (bytes, file count) under `root`, or (0, 0) if it does not exist."""
+    if not root.is_dir():
+        return 0, 0
+    total = count = 0
+    for path in root.rglob("*"):
+        if path.is_file():
+            total += path.stat().st_size
+            count += 1
+    return total, count
+
+
+def _gb(size_bytes: int) -> str:
+    """Format a byte count for a terminal table."""
+    return f"{size_bytes / 1e9:,.2f} GB" if size_bytes >= 1e8 else f"{size_bytes / 1e6:,.1f} MB"
+
+
+@app.command()
+def storage():
+    """Show what Quantix has written to disk, and what `clean` would remove."""
+    console.table_header(f"  {'category':<11} {'size':>11} {'files':>7}  path")
+    total = 0
+    for key, (label, root) in STORAGE_CATEGORIES.items():
+        size, count = _tree_size(root)
+        total += size
+        console.plain(f"  {key:<11} {_gb(size):>11} {count:>7}  {root}  ({label})")
+
+    database = DEFAULT_DB_PATH
+    if database.is_file():
+        console.plain(
+            f"  {'database':<11} {_gb(database.stat().st_size):>11} {1:>7}  {database}"
+        )
+        console.detail("             (not cleanable in bulk — remove runs with `db delete`)")
+    console.plain(f"  {'total':<11} {_gb(total):>11}")
+
+
+@app.command()
+def clean(
+    categories: List[str] = typer.Argument(
+        ..., help=f"What to delete. Choose from: {', '.join(STORAGE_CATEGORIES)}."
+    ),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip the confirmation prompt."),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Show what would be deleted and exit."
+    ),
+):
+    """Delete everything in one or more storage categories.
+
+    Irreversible. Measurements already recorded in the database survive — this
+    removes artifacts on disk, not history. To remove history, use `db delete`.
+    """
+    unknown = [c for c in categories if c not in STORAGE_CATEGORIES]
+    if unknown:
+        raise QuantixError(
+            f"Unknown categor{'y' if len(unknown) == 1 else 'ies'}: {', '.join(unknown)}. "
+            f"Choose from: {', '.join(STORAGE_CATEGORIES)}."
+        )
+
+    targets = []
+    total = 0
+    for key in dict.fromkeys(categories):
+        label, root = STORAGE_CATEGORIES[key]
+        size, count = _tree_size(root)
+        total += size
+        targets.append((key, label, root, size, count))
+
+    for key, label, root, size, count in targets:
+        console.plain(f"  {key:<11} {_gb(size):>11} {count:>6} file(s)  {root}")
+    if not total:
+        console.notice("Nothing to delete.")
+        return
+    console.plain(f"  {'total':<11} {_gb(total):>11}")
+
+    if dry_run:
+        console.notice("Dry run — nothing was deleted.")
+        return
+    if not yes and not typer.confirm(f"\nPermanently delete {_gb(total)}?"):
+        console.notice("Cancelled.")
+        return
+
+    for _key, _label, root, _size, _count in targets:
+        if not root.is_dir():
+            continue
+        for child in root.iterdir():
+            shutil.rmtree(child) if child.is_dir() else child.unlink()
+    console.success(f"Freed {_gb(total)}.")
 
 
 @app.command()
@@ -457,6 +576,56 @@ def db_show(
 
     if record["notes"]:
         console.detail(f"\n  {record['notes']}")
+
+
+@db_app.command("delete")
+def db_delete(
+    run: int = typer.Argument(..., help="Run id to delete."),
+    path: Path = typer.Option(DEFAULT_DB_PATH, "--path", help="Database file."),
+    artifacts: bool = typer.Option(
+        False, "--artifacts",
+        help="Also delete the raw tool output this run kept (off by default).",
+    ),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip the confirmation prompt."),
+):
+    """Delete one recorded run and everything measured under it.
+
+    Irreversible. Model rows that no other run refers to are pruned with it;
+    the GGUF files themselves are never touched.
+    """
+    with Store.open(path) as store:
+        record = store.get_run(run)
+        if record is None:
+            raise QuantixError(f"No run {run} in {path}.")
+        measurements = len(store.measurements_for_run(run))
+        kept = store.artifacts_for_run(run)
+
+        console.plain(
+            f"  run {run}  {record['started_at']}  {record['status']}  "
+            f"{record['label'] or ''}"
+        )
+        console.plain(f"  {measurements} measurement(s)"
+                      + (f", {len(kept)} artifact file(s)" if artifacts else ""))
+        if not yes and not typer.confirm("\nPermanently delete this run?"):
+            console.notice("Cancelled.")
+            return
+
+        freed = 0
+        if artifacts:
+            for artifact in kept:
+                candidate = Path(artifact["path"])
+                if candidate.is_file():
+                    freed += candidate.stat().st_size
+                    candidate.unlink()
+        counts = store.delete_run(run)
+        pruned = store.prune_orphan_models()
+
+    detail = ", ".join(f"{n} {name}" for name, n in counts.items() if n)
+    console.success(f"Deleted run {run} ({detail or 'no rows'}).")
+    if pruned:
+        console.detail(f"     pruned {pruned} model row(s) nothing referenced")
+    if freed:
+        console.detail(f"     freed {_gb(freed)} of raw output")
 
 
 @db_app.command("export")

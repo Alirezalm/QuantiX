@@ -354,7 +354,6 @@ def import_summary_csv(
     )
     store.finish_run(run_id, "completed")
 
-    measured_at = utcnow()
     for seq, source in enumerate(source_rows):
         variant = (source.get("variant") or "").strip()
         if not variant:

@@ -22,7 +22,6 @@ colour is never the only channel carrying identity.
 from pathlib import Path
 from typing import Optional
 
-import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 from matplotlib.ticker import FuncFormatter
 

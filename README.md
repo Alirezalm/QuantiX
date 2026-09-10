@@ -146,10 +146,12 @@ quantix quantize models/gguf/llama-3.2-1b-instruct-F16.gguf --type all
 # 4. Measure everything, into results/quantix.db
 quantix run
 
-# 5. Plot it
-quantix db export          # -> results/processed/<family>.csv
+# 5. Plot it — reads the database directly, no export needed
 python -m quantix.plots    # -> results/figures/
 ```
+
+`quantix db export` is separate: it writes CSVs for other tools, and plotting does not
+need it.
 
 ## Model families
 
@@ -188,10 +190,75 @@ model *and* quantization to pick at a given memory budget.
 | `gsm8k` | Grade-school math exact match | slow |
 
 ```bash
+quantix run --phase throughput               # just the fast one
 quantix run --phase throughput --phase kld   # skip the slow task evals
 ```
 
+Each phase's parameters are settable, and what you set is what gets recorded:
+
+```bash
+quantix run --phase throughput --prompt-sizes 512,4096 --gen-tokens 256 -r 20
+quantix run --phase latency --latency-runs 50 --latency-tokens 512 -c 8192
+quantix run --ngl 0                          # CPU only, every phase
+```
+
+| Phase | Options |
+|---|---|
+| `throughput` | `--prompt-sizes`, `--gen-tokens`, `--repetitions` |
+| `latency` | `--latency-runs`, `--latency-tokens` |
+| `perplexity` / `kld` | `--corpus`, `--ppl-chunks`, `--ppl-ctx` |
+| `mmlu` / `gsm8k` | `--limit` |
+| *(all of them)* | `--ngl`, `--ctx-size` |
+
+`--ngl` and `--ctx-size` are shared deliberately: the same values go to llama-bench,
+llama-server and llama-perplexity, and letting them differ between phases of one run
+would make those phases incomparable.
+
+The Measure tab exposes the same set, grouped under the phase each one affects.
+
+Note that the flat CSV has throughput columns only for the conventional
+`pp128/pp512/pp2048` and `tg128`. Measure other sizes and they are still recorded in full
+— the database keeps every one — but they have no column in the CSV, and Quantix says so
+when you start such a run.
+
 A skipped phase leaves its columns empty; the CSV keeps its full header either way.
+
+### Which phases produce which figures
+
+Each phase unlocks a set of figures. Run a subset and you get a subset — this is normal,
+not a failure, and the plotter tells you what is missing:
+
+| Phase | Figures it fills |
+|---|---|
+| *(any run)* | `fig01` model size, `fig12` trade-off heatmap |
+| `throughput` | `fig03` prompt throughput, `fig04` decode throughput |
+| `latency` | `fig02` peak memory, `fig05` TTFT, `fig06` end-to-end latency |
+| `perplexity` | `fig13` perplexity |
+| `kld` | `fig14` KL divergence, `fig15` top-1 agreement, `fig16` divergence-vs-size Pareto |
+| `mmlu` | `fig07` accuracy, `fig09` MMLU-vs-size Pareto |
+| `gsm8k` | `fig08` exact match, `fig10` GSM8K-vs-size Pareto |
+| `mmlu` + `throughput` | `fig11` MMLU-vs-speed Pareto |
+
+Size and the heatmap come from the files themselves, so they draw whatever you measured.
+
+### A throughput-only run, end to end
+
+```bash
+quantix run --phase throughput
+python -m quantix.plots
+```
+
+```
+Plotting run 1 from results/quantix.db
+  qwen3-0.6b: 4 figures -> results/figures  (12 skipped — needs --phase latency, perplexity, kld, mmlu, gsm8k)
+```
+
+Four figures is the correct answer for a throughput-only run: size, the heatmap, and the
+two throughput charts. The note names the phases that would fill the other twelve. A
+`--phase latency` run draws a different five, and so on down the table.
+
+Re-running the plotter after a later, fuller run replaces the figure set — figures the new
+run cannot support are deleted rather than left behind looking current.
 
 Selecting both `perplexity` and `kld` runs only the divergence pass — it reports the variant's own
 perplexity in the same pass, so measuring it twice would be wasted time.
@@ -233,6 +300,7 @@ quantix db runs              # every recorded run, newest first
 quantix db show              # one run's provenance, parameters and checks
 quantix db export --all      # every family -> results/processed/<family>.csv
 quantix db import old.csv    # load a pre-database summary CSV
+quantix db delete 3          # remove a run and everything under it
 ```
 
 `quantix db show` also lists the raw tool output the run kept — the llama-bench JSON and
@@ -243,6 +311,46 @@ CSVs are an **export**, not the source of truth. Each one is written with a
 `<name>.provenance.json` sidecar carrying the full record, and carries nine provenance columns of
 its own so a file that travels alone still says what produced it.
 
+## Deleting things
+
+Quantized models are large, and a KL-divergence run writes gigabytes of logits before
+cleaning them up. `quantix storage` shows where the space went:
+
+```
+$ quantix storage
+  category           size   files  path
+  gguf           12.55 GB      14  models/gguf  (Quantized models)
+  hf              6.47 GB      71  models/hf  (Hugging Face checkouts)
+  raw              0.2 MB      35  results/raw  (Raw tool output)
+  logits           0.0 MB       0  results/logits  (Saved logits)
+  figures          7.8 MB      84  results/figures  (Figures)
+  processed        0.0 MB       9  results/processed  (Exported CSVs)
+  database         0.2 MB       1  results/quantix.db
+  total          19.03 GB
+```
+
+```bash
+quantix clean gguf figures       # delete whole categories (asks first; --yes to skip)
+quantix clean logits --dry-run   # show what would go and stop
+quantix db delete 3              # delete one recorded run
+quantix db delete 3 --artifacts  # ...and the raw tool output it kept
+```
+
+The Runs tab has the same thing: a Storage table with a **Clear** per category, a **Delete
+run** button on any run, and per-file delete on models and CSVs. Every one of them shows
+what will go and how much it frees before doing it.
+
+Two rules the tool enforces rather than documents:
+
+- **Deleting files never deletes history.** Removing a GGUF leaves every measurement taken
+  from it intact — the number stays true after the artifact is tidied away, and the
+  measurement is the more valuable half. Only `db delete` removes measurements.
+- **The database is not clearable in bulk.** There is no "delete all runs" button anywhere.
+  Runs go one at a time, deliberately.
+
+Nothing can be deleted while a job is running, and every path is checked to be inside a
+directory Quantix manages before anything is removed.
+
 ## Web UI
 
 ```bash
@@ -251,19 +359,19 @@ quantix ui        # -> http://127.0.0.1:8000
 
 | Tab | What you can do |
 |---|---|
-| **Models** | Download, convert, quantize; families and their variants |
-| **Measure** | Pick models, variants, phases, corpus and limits; start a run |
-| **Results** | Run provenance header, charts, the full measurement table |
-| **Runs** | Every recorded run: provenance, checks, parameters, raw output kept; export its CSVs, plot it, or import a legacy summary |
-| **Figures** | Per-model sets and the cross-model comparison set |
-| **Serve** | Start/stop a background `llama-server` on any GGUF |
+| **Models** | What is on disk, per family, with a size bar per variant. Download a checkout, convert it, quantize it, delete a file, or serve one over HTTP |
+| **Measure** | Pick phases, models and variants; set every per-phase option; start the run and watch the progress grid |
+| **Results** | Run picker with full provenance and checks, an **interactive chart**, the measurement table, the generated figures, and storage |
 
-Everything the CLI can do, the UI can do. The Runs tab is the browser's view of
-`quantix db`: the same list, the same provenance, the same export.
+The chart is the reason the Results tab exists. Pick any measured metric for Y, and
+either the variant ladder (bars) or another metric (scatter) for X — so `Mean KLD` against
+`Size` draws the quality-vs-size trade-off, `Decode` against `Variant` draws the speed
+ladder, and a log-Y toggle handles metrics like divergence that span orders of magnitude.
+With several models loaded, each is drawn as its own line along the ladder. Variant colours
+are shared with the exported figures, so a quantization is the same colour on screen as in
+a PNG.
 
-The Results tab leads with **which model** the table describes, the machine and llama.cpp build
-behind it, and a loud badge when the run was a capped smoke test. A progress dock draws one grid
-per family against the selected phases.
+Everything the CLI can do, the UI can do.
 
 Two things worth knowing:
 
@@ -280,13 +388,15 @@ files, so anything that can reach it can do what you can. Do not put it on a sha
 | Command | Does | Options |
 |---|---|---|
 | `models` | List the GGUF families and variants on disk | `--family` |
+| `storage` | Show what Quantix has written to disk | — |
+| `clean CATEGORY...` | Delete whole storage categories | `--yes`, `--dry-run` |
 | `download MODEL_ID` | `hf download` into `models/hf/` | `--local-dir`, `--revision` |
 | `convert MODEL_DIR` | HF model → GGUF | `--outtype`, `--outfile` |
 | `quantize MODEL` | GGUF → lower precision | `--type` (or `all`), `--outfile` |
 | `benchmark [MODEL]` | Throughput via `llama-bench` | `--all`, `--family`, `--prompt-sizes`, `--gen-tokens`, `--repetitions`, `--ngl`, `--outfile` |
 | `serve MODEL` | Foreground `llama-server` | `--host`, `--port`, `--ctx-size`, `--parallel`, `--ngl`, `--cache-prompt` |
-| `run` | The measurement pipeline | `--phase`, `--family`, `--variant`, `--latency-runs`, `--limit`, `--corpus`, `--ppl-chunks`, `--ppl-ctx`, `--label`, `--db`, `--outfile` |
-| `db init/runs/show/export/import` | The measurement database | `--path`, `--outfile`, `--family`, `--all`, `--label`, `--limit` |
+| `run` | The measurement pipeline | scope: `--phase`, `--family`, `--variant` · throughput: `--prompt-sizes`, `--gen-tokens`, `--repetitions` · latency: `--latency-runs`, `--latency-tokens` · perplexity: `--corpus`, `--ppl-chunks`, `--ppl-ctx` · evals: `--limit` · shared: `--ngl`, `--ctx-size` · `--label`, `--db`, `--outfile` |
+| `db init/runs/show/export/import/delete` | The measurement database | `--path`, `--outfile`, `--family`, `--all`, `--label`, `--limit`, `--artifacts`, `--yes` |
 | `ui` | Local web interface | `--host`, `--port`, `--open/--no-open` |
 
 Figures are a module, not a subcommand:
@@ -378,9 +488,10 @@ These are real, and this section exists so nobody has to discover them by being 
   warmup and no cooldown, and each family's baseline is measured once at the start. On a laptop
   that systematically disadvantages whatever is measured last. When gaps are small, compare
   across runs rather than between neighbours within one.
-- **Peak memory is host RSS.** Meaningful under unified memory; on a discrete GPU the weights live
-  in VRAM and this column will not reflect them. The same column name means different things on
-  different machines.
+- **Peak memory is host RSS, and is not always obtainable.** Meaningful under unified memory; on a
+  discrete GPU the weights live in VRAM and this column will not reflect them. Where the OS
+  refuses to report a live server's task info, the column is left empty rather than filled with
+  whatever was last sampled.
 - **Single-stream only.** Everything is measured at batch 1, where decode is memory-bandwidth
   bound. Under real serving load the picture changes, and quantization's advantage can shrink.
 - **Perplexity is corpus-relative.** A perplexity from one corpus says nothing about a perplexity

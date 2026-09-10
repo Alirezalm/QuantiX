@@ -18,7 +18,6 @@ Figure definitions and the shared chart style. Orchestration -- which
 families to draw, and where -- lives in `render.py`.
 """
 
-import argparse
 import csv
 from pathlib import Path
 

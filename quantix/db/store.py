@@ -13,7 +13,7 @@ import json
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Optional, Sequence
+from typing import Any, Iterable, Optional
 
 from ..config import DEFAULT_DB_PATH
 
@@ -211,6 +211,56 @@ class Store:
         """Return the most recent run's id, or None if the database is empty."""
         row = self.conn.execute("SELECT MAX(id) AS id FROM runs").fetchone()
         return row["id"]
+
+    def delete_run(self, run_id: int) -> dict:
+        """Delete a run and everything recorded under it.
+
+        Measurements, samples, checks and artifact *records* go with it via
+        ON DELETE CASCADE. The artifact *files* on disk are not touched here —
+        deciding whether to keep raw tool output is the caller's call, and this
+        layer does not do filesystem work.
+
+        Model rows survive: they are a catalogue of what exists on disk, not
+        part of the run. Use `prune_orphan_models()` to drop ones nothing
+        references any more.
+
+        Args:
+            run_id: The run to delete.
+
+        Returns:
+            Counts of what was removed, for reporting back to the user.
+
+        Raises:
+            KeyError: If there is no such run.
+        """
+        if self.get_run(run_id) is None:
+            raise KeyError(run_id)
+
+        counts = {
+            table: self.conn.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE run_id = ?", (run_id,)
+            ).fetchone()[0]
+            for table in ("measurements", "run_checks", "artifacts", "system_samples")
+        }
+        counts["samples"] = self.conn.execute(
+            """SELECT COUNT(*) FROM samples
+                WHERE measurement_id IN (SELECT id FROM measurements WHERE run_id = ?)""",
+            (run_id,),
+        ).fetchone()[0]
+
+        self.conn.execute("DELETE FROM runs WHERE id = ?", (run_id,))
+        return counts
+
+    def prune_orphan_models(self) -> int:
+        """Drop model rows that no surviving measurement refers to.
+
+        Returns:
+            How many rows were removed.
+        """
+        cursor = self.conn.execute(
+            "DELETE FROM models WHERE id NOT IN (SELECT DISTINCT model_id FROM measurements)"
+        )
+        return cursor.rowcount
 
     # -- models ------------------------------------------------------------
 

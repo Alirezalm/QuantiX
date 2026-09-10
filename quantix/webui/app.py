@@ -27,6 +27,7 @@ import csv
 import io
 import json
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -43,6 +44,7 @@ import quantix
 from quantix.db.store import Store
 from quantix.export import (
     TEXT_CSV_FIELDS,
+    rows_for_run,
     export_all_families,
     families_in_run,
     import_summary_csv,
@@ -602,6 +604,13 @@ async def job_run(request: Request) -> dict:
     corpus = body.get("corpus")
     ppl_chunks = int(body.get("ppl_chunks") or quantix.DEFAULT_PPL_CHUNKS)
     ppl_ctx_size = int(body.get("ppl_ctx_size") or quantix.DEFAULT_PPL_CTX_SIZE)
+    prompt_sizes = body.get("prompt_sizes") or list(quantix.DEFAULT_PROMPT_SIZES)
+    gen_tokens = int(body.get("gen_tokens") or quantix.DEFAULT_GEN_TOKENS)
+    repetitions = int(body.get("repetitions") or quantix.DEFAULT_REPETITIONS)
+    latency_tokens = int(body.get("latency_tokens") or quantix.DEFAULT_LATENCY_TOKENS)
+    ngl = body.get("ngl")
+    ngl = quantix.DEFAULT_NGL if ngl is None else int(ngl)
+    ctx_size = int(body.get("ctx_size") or quantix.DEFAULT_CTX_SIZE)
     run_label = (body.get("label") or "").strip() or None
     families = body.get("families") or None
     variants = body.get("variants") or None
@@ -650,6 +659,9 @@ async def job_run(request: Request) -> dict:
             families=families, variants=variants, label=run_label,
             corpus=Path(corpus) if corpus else None,
             ppl_chunks=ppl_chunks, ppl_ctx_size=ppl_ctx_size,
+            prompt_sizes=prompt_sizes, gen_tokens=gen_tokens,
+            repetitions=repetitions, latency_tokens=latency_tokens,
+            ngl=ngl, ctx_size=ctx_size,
         ),
         limit=limit,
         latency_runs=latency_runs,
@@ -883,12 +895,20 @@ def api_run(run_id: int) -> dict:
         measurements = store.measurements_for_run(run_id)
         checks = store.checks_for_run(run_id)
         artifacts = store.artifacts_for_run(run_id)
+        rows = []
+        for family in families_in_run(store, run_id):
+            for row in rows_for_run(store, run_id, family=family):
+                rows.append({**row, "family": family})
 
     return {
         "run": run,
         "params": json.loads(run["params_json"]) if run["params_json"] else {},
         "checks": checks,
         "artifacts": artifacts,
+        # Rows come straight from the store, not from an exported CSV: a CSV may
+        # be missing, stale, or from another run, and the results view must show
+        # the run the user actually selected.
+        "rows": rows,
         "families": sorted({m["family"] for m in measurements}),
         "variants": sorted({m["variant"] for m in measurements}),
         "measurement_count": len(measurements),
@@ -1167,6 +1187,160 @@ def api_figure_file(name: str) -> FileResponse:
         raise HTTPException(status_code=404, detail="Not found.")
     media = "application/pdf" if target.suffix == ".pdf" else "image/png"
     return FileResponse(target, media_type=media)
+
+
+# --------------------------------------------------------------------------
+# Deleting things
+#
+# Everything here is destructive and irreversible, so all of it goes through
+# three guards: the target must resolve inside a directory Quantix manages, no
+# job may be running (deleting a GGUF out from under a benchmark would produce
+# nonsense, not an error), and every response reports exactly what went and how
+# much space it freed.
+# --------------------------------------------------------------------------
+
+def _tree_size(root: Path) -> tuple[int, int]:
+    """Return (bytes, file count) under `root`, or (0, 0) if it does not exist."""
+    if not root.is_dir():
+        return 0, 0
+    total = count = 0
+    for path in root.rglob("*"):
+        if path.is_file():
+            total += path.stat().st_size
+            count += 1
+    return total, count
+
+
+def _require_idle(action: str) -> None:
+    """Refuse a destructive action while a job is running."""
+    with _LOCK:
+        # _JOB is None until the first job of the session starts.
+        running = _JOB is not None and _JOB["status"] == "running"
+    if running:
+        raise HTTPException(
+            status_code=409,
+            detail=f"A job is running. Stop it before {action}.",
+        )
+
+
+def _remove(path: Path) -> int:
+    """Delete a file or directory tree, returning the bytes freed."""
+    if path.is_dir():
+        freed, _ = _tree_size(path)
+        shutil.rmtree(path)
+        return freed
+    freed = path.stat().st_size
+    path.unlink()
+    return freed
+
+
+@app.get("/api/storage")
+def api_storage() -> dict:
+    """What Quantix has written to disk, by category, with sizes."""
+    categories = []
+    for key, (label, root) in quantix.STORAGE_CATEGORIES.items():
+        size, count = _tree_size(root)
+        categories.append({
+            "key": key, "label": label, "path": str(root),
+            "bytes": size, "files": count, "exists": root.is_dir(),
+        })
+
+    db = quantix.DEFAULT_DB_PATH
+    return {
+        "categories": categories,
+        "database": {
+            "path": str(db),
+            "bytes": db.stat().st_size if db.is_file() else 0,
+            "exists": db.is_file(),
+        },
+    }
+
+
+@app.delete("/api/storage/{category}")
+def api_storage_clear(category: str) -> dict:
+    """Delete everything in one storage category."""
+    if category not in quantix.STORAGE_CATEGORIES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown category '{category}'. "
+                   f"Choose from: {', '.join(quantix.STORAGE_CATEGORIES)}.",
+        )
+    _require_idle(f"clearing {category}")
+
+    label, root = quantix.STORAGE_CATEGORIES[category]
+    if not root.is_dir():
+        return {"category": category, "freed_bytes": 0, "removed": 0}
+
+    freed, count = _tree_size(root)
+    for child in root.iterdir():
+        _remove(child)
+    return {"category": category, "label": label, "freed_bytes": freed, "removed": count}
+
+
+@app.delete("/api/models/file")
+def api_delete_model(path: str) -> dict:
+    """Delete one GGUF file, or one Hugging Face checkout directory.
+
+    The model's rows in the database are left alone: a measurement stays true
+    after the file it described is gone, and deleting the history because the
+    artifact was tidied up would lose the more valuable half.
+    """
+    _require_idle("deleting a model")
+    target = Path(path)
+    root = (quantix.DEFAULT_GGUF_DIR if target.suffix == ".gguf"
+            else quantix.DEFAULT_MODELS_DIR)
+    target = _contained(target, root)
+    if not target.exists():
+        raise HTTPException(status_code=404, detail=f"{path} not found.")
+
+    freed = _remove(target)
+    return {"path": str(target), "freed_bytes": freed}
+
+
+@app.delete("/api/runs/{run_id}")
+def api_delete_run(run_id: int, artifacts: bool = False) -> dict:
+    """Delete one recorded run.
+
+    Args:
+        run_id: The run to remove.
+        artifacts: Also delete the raw tool output it kept. Off by default —
+            those files are the evidence behind the numbers, and they are
+            shared with no other run only by convention.
+    """
+    _require_idle("deleting a run")
+    if not quantix.DEFAULT_DB_PATH.exists():
+        raise HTTPException(status_code=404, detail="No measurement database yet.")
+
+    freed = 0
+    with Store.open(quantix.DEFAULT_DB_PATH) as store:
+        if artifacts:
+            for artifact in store.artifacts_for_run(run_id):
+                candidate = Path(artifact["path"])
+                if candidate.is_file():
+                    freed += _remove(candidate)
+        try:
+            counts = store.delete_run(run_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail=f"No run {run_id}.")
+        pruned = store.prune_orphan_models()
+
+    return {"run_id": run_id, "deleted": counts, "pruned_models": pruned,
+            "freed_bytes": freed}
+
+
+@app.delete("/api/summaries")
+def api_delete_summary(path: str) -> dict:
+    """Delete one exported CSV and its provenance sidecar."""
+    _require_idle("deleting a CSV")
+    target = _contained(Path(path), quantix.DEFAULT_PROCESSED_DIR)
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail=f"{path} not found.")
+
+    freed = _remove(target)
+    sidecar = target.with_suffix(".provenance.json")
+    if sidecar.is_file():
+        freed += _remove(sidecar)
+    return {"path": str(target), "freed_bytes": freed}
 
 
 # --------------------------------------------------------------------------

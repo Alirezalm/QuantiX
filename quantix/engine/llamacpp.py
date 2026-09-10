@@ -12,6 +12,7 @@ output until the process exited.
 """
 
 import contextlib
+import socket
 import subprocess
 import sys
 import time
@@ -398,11 +399,39 @@ def serve_model(
     return subprocess.run(command).returncode
 
 
-def _wait_for_server(host: str, port: int, timeout: float = 60.0) -> None:
-    """Poll llama-server's /health endpoint until it responds or timeout."""
+def _port_is_open(host: str, port: int) -> bool:
+    """True if something is already accepting connections on host:port."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.settimeout(0.4)
+        return probe.connect_ex((host, port)) == 0
+
+
+def _wait_for_server(
+    host: str, port: int, process: subprocess.Popen, timeout: float = 60.0
+) -> None:
+    """Poll llama-server's /health until it responds, or our process dies.
+
+    Watching the process matters as much as the endpoint. If the port is taken,
+    llama-server exits immediately — and a health check would then be answered
+    by whatever *else* is listening, so the caller would happily measure a
+    different model and never know. Dying is the signal; the endpoint alone is
+    not proof the server is ours.
+
+    Raises:
+        QuantixError: If the server process exited before becoming ready.
+        TimeoutError: If it never answered within `timeout`.
+    """
     url = f"http://{host}:{port}/health"
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
+        exit_code = process.poll()
+        if exit_code is not None:
+            raise QuantixError(
+                f"llama-server exited with code {exit_code} before becoming ready on "
+                f"{host}:{port}. The usual cause is that the port is already in use — "
+                f"check for a leftover server with `lsof -i :{port}`.",
+                exit_code=exit_code or 1,
+            )
         try:
             with urllib.request.urlopen(url, timeout=1) as resp:
                 if resp.status == 200:
@@ -439,6 +468,16 @@ def running_server(
     if not SERVER_BIN.exists():
         raise FileNotFoundError(f"{SERVER_BIN} not found. Build llama.cpp first.")
 
+    # Refuse before spawning rather than after: a server we did not start will
+    # answer /health perfectly well, and every number taken against it would
+    # describe the wrong model.
+    if _port_is_open(host, port):
+        raise QuantixError(
+            f"Something is already listening on {host}:{port}. Measuring against it "
+            f"would report another model's numbers. Stop it (`lsof -i :{port}`) or "
+            "pick a different port."
+        )
+
     server = subprocess.Popen(
         [
             str(SERVER_BIN),
@@ -453,7 +492,7 @@ def running_server(
         stderr=subprocess.DEVNULL,
     )
     try:
-        _wait_for_server(host, port)
+        _wait_for_server(host, port, server)
         yield server
     finally:
         server.terminate()

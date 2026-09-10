@@ -18,8 +18,8 @@ from typing import Optional
 
 from ..config import DEFAULT_DB_PATH, DEFAULT_FIGURES_DIR, DEFAULT_PROCESSED_DIR
 from ..db.store import Store
+from ..pipeline import RUN_PHASES
 from ..export import rows_for_run
-from ..provenance import read_sidecar
 from . import figures
 from .comparison import render_comparison
 
@@ -59,6 +59,24 @@ def _stamp_provenance(csv_path: Optional[Path], run: Optional[dict], params: Opt
     return note
 
 
+def _skipped_note(drawn: int, measured_phases: set[str]) -> str:
+    """Explain a short figure count by naming the phases that would fill it.
+
+    A partial run drawing 4 of 16 figures looks broken unless you are told
+    why — so say how many were skipped and which measurements are missing,
+    rather than leaving the reader to count.
+    """
+    skipped = len(figures.FIGURES) - drawn
+    if skipped <= 0:
+        return ""
+    missing = [phase for phase in RUN_PHASES if phase not in measured_phases]
+    if not missing:
+        # Every phase ran but some figures still had nothing to draw from — a
+        # phase that failed, or a metric the tool did not report.
+        return f"  ({skipped} skipped for want of data)"
+    return f"  ({skipped} skipped — needs --phase {', '.join(missing)})"
+
+
 def render_from_run(
     run_id: int,
     outdir: Path,
@@ -88,6 +106,7 @@ def render_from_run(
             )
         by_family = {family: rows_for_run(store, run_id, family=family) for family in chosen}
         params = store.get_run(run_id)["params_json"]
+        measured_phases = {m["phase"] for m in measurements}
 
     import json
 
@@ -97,7 +116,7 @@ def render_from_run(
     for family, rows in by_family.items():
         target = outdir if len(by_family) == 1 else outdir / family
         drawn[family] = figures.render_family(rows, target)
-        print(f"  {family}: {len(drawn[family])} figures -> {target}")
+        print(f"  {family}: {len(drawn[family])} figures -> {target}{_skipped_note(len(drawn[family]), measured_phases)}")
 
     comparison = render_comparison(by_family, outdir / COMPARISON_DIRNAME)
     if comparison:
